@@ -92,3 +92,30 @@ fn main() {
         process::exit(1);
     }
 }
+
+
+// Tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_load_tensors() {
+        let tensors = load_tensors("tests/test.safetensors");
+        assert_eq!(tensors.len(), 2);
+    }
+
+    #[test]
+    fn test_inspect_command() {
+        let output = process::Command::new("cargo")
+            .args(&["run", "--", "inspect", "tests/test.safetensors"])
+            .output()
+            .expect("Failed to execute command");
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let summaries: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(summaries.len(), 2);
+    }
+
+}
