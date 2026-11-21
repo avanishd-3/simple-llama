@@ -11,5 +11,5 @@ set -e # Exit early if any commands fail
   cargo build --release --target-dir=/tmp/simple-llama --manifest-path Cargo.toml
 )
 
-# - Edit this to change how the program runs locally
+# Edit this to change how the program runs locally
 exec /tmp/simple-llama/release/simple-llama "$@"

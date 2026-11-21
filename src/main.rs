@@ -76,18 +76,51 @@ fn load_tensors(path: &str) -> HashMap<String, Tensor> {
     tensors
 }
 
+// Turn each token into an embedding
+fn embed(id_path: &str, tensors: HashMap<String, Tensor>) -> Vec<Vec<f32>> {
+    // Load ids from ids.json
+    let ids_json = fs::read_to_string(id_path).unwrap_or_else(|err| {
+        eprintln!("failed to read {id_path}: {err}");
+        process::exit(1);
+    });
+    let ids: Vec<usize> = serde_json::from_str(&ids_json).unwrap_or_else(|err| {
+        eprintln!("failed to parse {id_path}: {err}");
+        process::exit(1);
+    });
+
+    // Get wte and wpe from model.safetensors
+    let wte = tensors.get("wte.weight").unwrap();
+    let wpe = tensors.get("wpe.weight").unwrap();
+
+    // For the ID at position i in ids.json, take row id of wte.weight, take row i of wpe.weight, and add them
+    let embeddings: Vec<Vec<f32>> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| {
+            let wte_row = &wte.values[(id * wte.shape[1] as usize)..((id + 1) * wte.shape[1] as usize)];
+            let wpe_row = &wpe.values[(i * wpe.shape[1] as usize)..((i + 1) * wpe.shape[1] as usize)];
+            wte_row.iter().zip(wpe_row.iter()).map(|(a, b)| a + b).collect()
+        })
+        .collect();
+
+    embeddings
+}
+
+
+
 fn main() {
     // You can use print statements as follows for debugging, they'll be visible when running tests.
     eprintln!("Logs from your program will appear here!");
 
     let args: Vec<String> = env::args().collect();
-    if args.len() < 3 {
-        eprintln!("Usage: {} inspect <model.safetensors>", args[0]);
-        process::exit(1);
-    }
 
     match args[1].as_str() {
         "inspect" => {
+            if args.len() < 3 {
+                eprintln!("Usage: {} inspect <model.safetensors>", args[0]);
+                process::exit(1);
+            }
+
             let tensors = load_tensors(&args[2]);
             let mut names: Vec<&String> = tensors.keys().collect();
             names.sort();
@@ -116,6 +149,16 @@ fn main() {
                 .collect();
             println!("{}", serde_json::to_string(&summaries).unwrap());
         }
+        "embed" => {
+            if args.len() < 4 {
+                eprintln!("Usage: {} embed <model.safetensors> <id_path>", args[0]);
+                process::exit(1);
+            }
+            let tensors = load_tensors(&args[2]);
+            let id_path = &args[3];
+            let embeddings = embed(id_path, tensors);
+            println!("{}", serde_json::to_string(&embeddings).unwrap());
+        }
         _ => {
             eprintln!("Unknown command {}", args[1]);
             process::exit(1);
@@ -130,7 +173,7 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn create_test_model(path: &str) {
+    fn create_test_model_basic(path: &str) {
         let header = br#"{"a_tensor":{"dtype":"I32","shape":[5],"data_offsets":[24,44]},"z_tensor":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]}}"#;
         let mut padded_header = header.to_vec();
         while padded_header.len() % 8 != 0 {
@@ -154,9 +197,33 @@ mod tests {
         fs::write(path, file).unwrap();
     }
 
+    fn create_test_model_embed(path: &str) {
+        let header = br#"{"wte.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]},"wpe.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[16,32]}}"#;
+        let mut padded_header = header.to_vec();
+        while padded_header.len() % 8 != 0 {
+            padded_header.push(b' ');
+        }
+
+        let mut data = Vec::new();
+        for value in [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&(padded_header.len() as u64).to_le_bytes());
+        file.extend_from_slice(&padded_header);
+        file.extend_from_slice(&data);
+
+        fs::create_dir_all("test").unwrap();
+        fs::write(path, file).unwrap();
+        fs::write("test/ids.json", br#"[1, 0]"#).unwrap();
+    }
+
+    
+
     #[test]
     fn test_load_tensors() {
-        create_test_model("test/model.safetensors");
+        create_test_model_basic("test/model.safetensors");
         let tensors = load_tensors("test/model.safetensors");
         assert_eq!(tensors.len(), 2);
 
@@ -173,7 +240,7 @@ mod tests {
 
     #[test]
     fn test_inspect_command() {
-        create_test_model("test/model.safetensors");
+        create_test_model_basic("test/model.safetensors");
         let output = process::Command::new("cargo")
             .args(&["run", "--quiet", "--", "inspect", "test/model.safetensors"])
             .output()
@@ -191,6 +258,19 @@ mod tests {
         assert_eq!(summaries[1].get("dtype").unwrap(), &serde_json::json!("F32"));
         assert_eq!(summaries[1].get("shape").unwrap(), &serde_json::json!([2, 3]));
         assert_eq!(summaries[1].get("first").unwrap(), &serde_json::json!([1.25, -2.5, 3.75, 4.5]));
+    }
+
+    #[test]
+    fn test_embed() {
+        create_test_model_embed("test/embed_model.safetensors");
+        let output = process::Command::new("cargo")
+            .args(&["run", "--quiet", "--", "embed", "test/embed_model.safetensors", "test/ids.json"])
+            .output()
+            .expect("Failed to execute command");
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let embeddings: Vec<Vec<f32>> = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(embeddings, vec![vec![13.0, 24.0], vec![31.0, 42.0]]);
     }
 
 }
