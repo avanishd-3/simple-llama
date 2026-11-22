@@ -215,7 +215,7 @@ fn multi_head_attention(
     // Attention formula: attention = softmax(Q * K^T / sqrt(d_k)) * V
     // Compute the attention weights for each position
     
-    for position in 0..input.len() {
+    for (position, query) in queries.iter().enumerate() {
         let mut concatenated = Vec::with_capacity(num_embeddings);
 
         // For each head, compute attention weights
@@ -223,11 +223,11 @@ fn multi_head_attention(
             let head_start = head * head_dim;
             let mut scores = Vec::new();
 
-            for earlier in 0..=position {
+            for key in keys.iter().take(position + 1) {
                 let mut score = 0.0f32;
                 for dim in 0..head_dim {
-                    score += queries[position][head_start + dim]
-                        * keys[earlier][head_start + dim];
+                    score += query[head_start + dim]
+                        * key[head_start + dim];
                 }
                 scores.push(score / scale);
             }
@@ -274,7 +274,7 @@ fn softmax(x: Vec<f32>) -> Vec<f32> {
 */
 
 // GPT-2 layer norm formula: layer_norm(x) = (x - mean) / sqrt(variance + 0.00001) * weight + bias
-fn layer_norm(x: Vec<f32>, weight: &Vec<f32>, bias: &Vec<f32>) -> Vec<f32> {
+fn layer_norm(x: Vec<f32>, weight: &[f32], bias: &[f32]) -> Vec<f32> {
 
     let mean = x.iter().sum::<f32>() / x.len() as f32;
     let variance = x.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / x.len() as f32;
