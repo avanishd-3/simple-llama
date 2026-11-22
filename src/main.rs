@@ -10,6 +10,10 @@ struct Tensor {
     values: Vec<f32>,
 }
 
+/*
+    Helpers
+ */
+
 // Reads every tensor in a safetensors file, with all of its numbers.
 fn load_tensors(path: &str) -> HashMap<String, Tensor> {
     let file = fs::read(path).unwrap_or_else(|err| {
@@ -73,6 +77,50 @@ fn load_tensors(path: &str) -> HashMap<String, Tensor> {
     tensors
 }
 
+fn parse_config(path: &str) -> (usize, usize) {
+    let config_json = fs::read_to_string(path).unwrap_or_else(|err| {
+        eprintln!("failed to read {path}: {err}");
+        process::exit(1);
+    });
+    let config: serde_json::Value = serde_json::from_str(&config_json).unwrap_or_else(|err| {
+        eprintln!("failed to parse {path}: {err}");
+        process::exit(1);
+    });
+
+    let num_heads = config["n_head"].as_u64().unwrap_or_else(|| {
+        eprintln!("failed to get n_heads from {path}");
+        process::exit(1);
+    }) as usize;
+
+    let num_embeddings = config["n_embd"].as_u64().unwrap_or_else(|| {
+        eprintln!("failed to get n_embd from {path}");
+        process::exit(1);
+    }) as usize;
+
+    (num_heads, num_embeddings)
+}
+
+fn parse_layer_num(layer_num_str: &str) -> usize {
+    layer_num_str.parse::<usize>().unwrap_or_else(|err| {
+        eprintln!("failed to parse layer number: {err}");
+        process::exit(1);
+    })
+}
+
+fn parse_input(path: &str) -> Vec<Vec<f32>> {
+    let input_json = fs::read_to_string(path).unwrap_or_else(|err| {
+        eprintln!("failed to read {path}: {err}");
+        process::exit(1);
+    });
+
+    let input: Vec<Vec<f32>> = serde_json::from_str(&input_json).unwrap_or_else(|err| {
+        eprintln!("failed to parse {path}: {err}");
+        process::exit(1);
+    });
+
+    input
+}
+
 // Turn each token into an embedding
 fn embed(id_path: &str, tensors: HashMap<String, Tensor>) -> Vec<Vec<f32>> {
     // Load ids from ids.json
@@ -103,7 +151,10 @@ fn embed(id_path: &str, tensors: HashMap<String, Tensor>) -> Vec<Vec<f32>> {
     embeddings
 }
 
-// Multi-head attention
+/*
+    Multi-head attention implementation.
+ */
+
 // Can set n_heads = 1 in config to get single-head attention but all LLMs use multi-head attention.
 fn multi_head_attention(
     layer_num: usize,
@@ -218,6 +269,24 @@ fn softmax(x: Vec<f32>) -> Vec<f32> {
     exp.iter().map(|&v| v / sum).collect()
 }
 
+/*
+    Layer norm implementation
+*/
+
+// GPT-2 layer norm formula: layer_norm(x) = (x - mean) / sqrt(variance + 0.00001) * weight + bias
+fn layer_norm(x: Vec<f32>, weight: &Vec<f32>, bias: &Vec<f32>) -> Vec<f32> {
+
+    let mean = x.iter().sum::<f32>() / x.len() as f32;
+    let variance = x.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / x.len() as f32;
+    let std = (variance + 1e-5).sqrt(); // I think GPT-2 uses 1e-5 to avoid division by 0
+    x.iter()
+        .enumerate()
+        .map(|(i, &v)| (v - mean) / (std) * weight[i] + bias[i])
+        .collect()
+}
+
+
+
 
 
 fn main() {
@@ -281,47 +350,47 @@ fn main() {
             
             let tensors = load_tensors(&args[2]);
 
-            // Get number of heads and number of embeddings from config.json
-            let config_path = &args[3];
-            let config_json = fs::read_to_string(config_path).unwrap_or_else(|err| {
-                eprintln!("failed to read {config_path}: {err}");
-                process::exit(1);
-            });
-            let config: serde_json::Value = serde_json::from_str(&config_json).unwrap_or_else(|err| {
-                eprintln!("failed to parse {config_path}: {err}");
-                process::exit(1);
-            });
-
-            let num_heads = config["n_head"].as_u64().unwrap_or_else(|| {
-                eprintln!("failed to get n_heads from {config_path}");
-                process::exit(1);
-            }) as usize;
-
-            let num_embeddings = config["n_embd"].as_u64().unwrap_or_else(|| {
-                eprintln!("failed to get n_embd from {config_path}");
-                process::exit(1);
-            }) as usize;
-
-            // Layer to use for attention
-            let layer_num = &args[4].parse::<usize>().unwrap_or_else(|err| {
-                eprintln!("failed to parse layer number: {err}");
-                process::exit(1);
-            });
-
-            let input_path = &args[5];
-            let input_json = fs::read_to_string(input_path).unwrap_or_else(|err| {
-                eprintln!("failed to read {input_path}: {err}");
-                process::exit(1);
-            });
-
-            // 1 row per position, ex: [[1], [2]]
-            let input: Vec<Vec<f32>> = serde_json::from_str(&input_json).unwrap_or_else(|err| {
-                eprintln!("failed to parse {input_path}: {err}");
-                process::exit(1);
-            });
+            // Parse all relevant stuff from files
+            let (num_heads, num_embeddings) = parse_config(&args[3]);
+            let layer_num = parse_layer_num(&args[4]);
+            let input = parse_input(&args[5]);
 
             // Compute attention output
-            let output = multi_head_attention(*layer_num, num_heads, num_embeddings, tensors, &input);
+            let output = multi_head_attention(layer_num, num_heads, num_embeddings, tensors, &input);
+            println!("{}", serde_json::to_string(&output).unwrap());
+        }
+        "block" => {
+            if args.len() < 6 {
+                eprintln!("Usage: {} block <model.safetensors> <config.json> <layer_num> <input.json>", args[0]);
+                process::exit(1);
+            }
+            
+            let tensors = load_tensors(&args[2]);
+
+            // Parse all relevant stuff from files
+            let (num_heads, num_embeddings) = parse_config(&args[3]);
+            let layer_num = parse_layer_num(&args[4]);
+            let input = parse_input(&args[5]);
+
+            // Layer norm a copy of each row
+            let layer_norm_weight = tensors.get(&format!("h.{layer_num}.ln_1.weight")).unwrap();
+            let layer_norm_bias = tensors.get(&format!("h.{layer_num}.ln_1.bias")).unwrap();
+
+            let normalized_input: Vec<Vec<f32>> = input.iter()
+                .map(|row| layer_norm(row.clone(), &layer_norm_weight.values, &layer_norm_bias.values))
+                .collect();
+
+            // Compute attention output on normalized input
+            let attention = multi_head_attention(layer_num, num_heads, num_embeddings, tensors, &normalized_input);
+
+            let mut output = Vec::new();
+            for (i, row) in input.iter().enumerate() {
+                let mut new_row = Vec::new();
+                for j in 0..row.len() {
+                    new_row.push(row[j] + attention[i][j]);
+                }
+                output.push(new_row);
+            }
             println!("{}", serde_json::to_string(&output).unwrap());
         }
         _ => {
@@ -362,8 +431,8 @@ mod tests {
         fs::write(path, file).unwrap();
     }
 
-    fn create_test_model_embed(path: &str) {
-        let header = br#"{"wte.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]},"wpe.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[16,32]}}"#;
+    fn create_test_model_combined(path: &str) {
+        let header = br#"{"wte.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]},"wpe.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[16,32]},"h.0.attn.c_attn.weight":{"dtype":"F32","shape":[2,6],"data_offsets":[32,80]},"h.0.attn.c_attn.bias":{"dtype":"F32","shape":[6],"data_offsets":[80,104]},"h.0.attn.c_proj.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[104,120]},"h.0.attn.c_proj.bias":{"dtype":"F32","shape":[2],"data_offsets":[120,128]},"h.0.ln_1.weight":{"dtype":"F32","shape":[2],"data_offsets":[128,136]},"h.0.ln_1.bias":{"dtype":"F32","shape":[2],"data_offsets":[136,144]}}"#;
         let mut padded_header = header.to_vec();
         while padded_header.len() % 8 != 0 {
             padded_header.push(b' ');
@@ -373,30 +442,13 @@ mod tests {
         for value in [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0] {
             data.extend_from_slice(&value.to_le_bytes());
         }
-
-        let mut file = Vec::new();
-        file.extend_from_slice(&(padded_header.len() as u64).to_le_bytes());
-        file.extend_from_slice(&padded_header);
-        file.extend_from_slice(&data);
-
-        fs::create_dir_all("test").unwrap();
-        fs::write(path, file).unwrap();
-        fs::write("test/ids.json", br#"[1, 0]"#).unwrap();
-    }
-
-    fn create_test_model_attn(path: &str) {
-        let header = br#"{"h.0.attn.c_attn.weight":{"dtype":"F32","shape":[2,6],"data_offsets":[0,48]},"h.0.attn.c_attn.bias":{"dtype":"F32","shape":[6],"data_offsets":[48,72]},"h.0.attn.c_proj.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[72,88]},"h.0.attn.c_proj.bias":{"dtype":"F32","shape":[2],"data_offsets":[88,96]}}"#;
-        let mut padded_header = header.to_vec();
-        while padded_header.len() % 8 != 0 {
-            padded_header.push(b' ');
-        }
-
-        let mut data = Vec::new();
         for value in [
             1.0f32, 0.0, 1.0, 0.0, 1.0, 0.0,
             0.0, 1.0, 0.0, 1.0, 0.0, 1.0,
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
             1.0, 0.0, 0.0, 1.0,
+            0.0, 0.0,
+            1.0, 1.0,
             0.0, 0.0,
         ] {
             data.extend_from_slice(&value.to_le_bytes());
@@ -452,9 +504,10 @@ mod tests {
 
     #[test]
     fn test_embed() {
-        create_test_model_embed("test/embed_model.safetensors");
+        create_test_model_combined("test/test_model.safetensors");
+        fs::write("test/ids.json", br#"[1, 0]"#).unwrap();
         let output = process::Command::new("cargo")
-            .args(&["run", "--quiet", "--", "embed", "test/embed_model.safetensors", "test/ids.json"])
+            .args(&["run", "--quiet", "--", "embed", "test/test_model.safetensors", "test/ids.json"])
             .output()
             .expect("Failed to execute command");
         assert!(output.status.success());
@@ -465,7 +518,7 @@ mod tests {
 
     #[test]
     fn test_attn() {
-        create_test_model_attn("test/attn_model.safetensors");
+        create_test_model_combined("test/test_model.safetensors");
         fs::write("test/attn_input.json", br#"[[1, 0],[0, 1]]"#).unwrap();
         fs::write("test/attn_config.json", br#"{"n_embd": 2, "n_head": 2, "n_layer": 1, "n_positions": 4, "vocab_size": 2}"#).unwrap();
 
@@ -475,7 +528,7 @@ mod tests {
                 "--quiet",
                 "--",
                 "attn",
-                "test/attn_model.safetensors",
+                "test/test_model.safetensors",
                 "test/attn_config.json",
                 "0",
                 "test/attn_input.json",
@@ -491,6 +544,36 @@ mod tests {
 
         assert!(attention[1][0] == 0.5);
         assert!((attention[1][1] - 0.7310585786300049).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_block() {
+        create_test_model_combined("test/test_model.safetensors");
+        fs::write("test/block_input.json", br#"[[1, 2]]"#).unwrap();
+        fs::write("test/block_config.json", br#"{"n_embd": 2, "n_head": 2, "n_layer": 1, "n_positions": 4, "vocab_size": 2}"#).unwrap();
+
+        let output = process::Command::new("cargo")
+            .args(&[
+                "run",
+                "--quiet",
+                "--",
+                "block",
+                "test/test_model.safetensors",
+                "test/block_config.json",
+                "0",
+                "test/block_input.json",
+            ])
+            .output()
+            .expect("Failed to execute command");
+        assert!(output.status.success());
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let block: Vec<Vec<f32>> = serde_json::from_str(&stdout).unwrap();
+
+        assert_eq!(block.len(), 1);
+        assert_eq!(block[0].len(), 2);
+        assert!((block[0][0] - 0.0).abs() < 1e-4);
+        assert!((block[0][1] - 3.0).abs() < 1e-4);
     }
 
 }
