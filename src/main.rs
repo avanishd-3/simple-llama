@@ -3,14 +3,14 @@ use std::env;
 use std::fs;
 use std::process;
 
-/// One table of numbers from a safetensors file.
+// One table of numbers from a safetensors file.
 struct Tensor {
     dtype: String,
     shape: Vec<u64>,
     values: Vec<f32>,
 }
 
-/// Reads every tensor in a safetensors file, with all of its numbers.
+// Reads every tensor in a safetensors file, with all of its numbers.
 fn load_tensors(path: &str) -> HashMap<String, Tensor> {
     let file = fs::read(path).unwrap_or_else(|err| {
         eprintln!("failed to read {path}: {err}");
