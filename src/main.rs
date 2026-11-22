@@ -410,7 +410,7 @@ mod tests {
     fn create_test_model_basic(path: &str) {
         let header = br#"{"a_tensor":{"dtype":"I32","shape":[5],"data_offsets":[24,44]},"z_tensor":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]}}"#;
         let mut padded_header = header.to_vec();
-        while padded_header.len() % 8 != 0 {
+        while !padded_header.len().is_multiple_of(8) {
             padded_header.push(b' ');
         }
 
@@ -434,7 +434,7 @@ mod tests {
     fn create_test_model_combined(path: &str) {
         let header = br#"{"wte.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]},"wpe.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[16,32]},"h.0.attn.c_attn.weight":{"dtype":"F32","shape":[2,6],"data_offsets":[32,80]},"h.0.attn.c_attn.bias":{"dtype":"F32","shape":[6],"data_offsets":[80,104]},"h.0.attn.c_proj.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[104,120]},"h.0.attn.c_proj.bias":{"dtype":"F32","shape":[2],"data_offsets":[120,128]},"h.0.ln_1.weight":{"dtype":"F32","shape":[2],"data_offsets":[128,136]},"h.0.ln_1.bias":{"dtype":"F32","shape":[2],"data_offsets":[136,144]}}"#;
         let mut padded_header = header.to_vec();
-        while padded_header.len() % 8 != 0 {
+        while !padded_header.len().is_multiple_of(8) {
             padded_header.push(b' ');
         }
 
@@ -484,7 +484,7 @@ mod tests {
     fn test_inspect_command() {
         create_test_model_basic("test/model.safetensors");
         let output = process::Command::new("cargo")
-            .args(&["run", "--quiet", "--", "inspect", "test/model.safetensors"])
+            .args(["run", "--quiet", "--", "inspect", "test/model.safetensors"])
             .output()
             .expect("Failed to execute command");
         assert!(output.status.success());
@@ -507,7 +507,7 @@ mod tests {
         create_test_model_combined("test/test_model.safetensors");
         fs::write("test/ids.json", br#"[1, 0]"#).unwrap();
         let output = process::Command::new("cargo")
-            .args(&["run", "--quiet", "--", "embed", "test/test_model.safetensors", "test/ids.json"])
+            .args(["run", "--quiet", "--", "embed", "test/test_model.safetensors", "test/ids.json"])
             .output()
             .expect("Failed to execute command");
         assert!(output.status.success());
@@ -523,7 +523,7 @@ mod tests {
         fs::write("test/attn_config.json", br#"{"n_embd": 2, "n_head": 2, "n_layer": 1, "n_positions": 4, "vocab_size": 2}"#).unwrap();
 
         let output = process::Command::new("cargo")
-            .args(&[
+            .args([
                 "run",
                 "--quiet",
                 "--",
@@ -543,7 +543,7 @@ mod tests {
         assert!(attention[0][1] == 0.0);
 
         assert!(attention[1][0] == 0.5);
-        assert!((attention[1][1] - 0.7310585786300049).abs() < 1e-6);
+        assert!((attention[1][1] - 0.731_058_6).abs() < 1e-6);
     }
 
     #[test]
@@ -553,7 +553,7 @@ mod tests {
         fs::write("test/block_config.json", br#"{"n_embd": 2, "n_head": 2, "n_layer": 1, "n_positions": 4, "vocab_size": 2}"#).unwrap();
 
         let output = process::Command::new("cargo")
-            .args(&[
+            .args([
                 "run",
                 "--quiet",
                 "--",
