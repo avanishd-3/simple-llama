@@ -152,7 +152,7 @@ fn embed(id_path: &str, tensors: HashMap<String, Tensor>) -> Vec<Vec<f32>> {
 }
 
 /*
-    Multi-head attention implementation.
+    Multi-head attention and MLP implementation.
  */
 
 // Can set n_heads = 1 in config to get single-head attention but all LLMs use multi-head attention.
@@ -160,7 +160,7 @@ fn multi_head_attention(
     layer_num: usize,
     num_heads: usize,
     num_embeddings: usize,
-    model_tensors: HashMap<String, Tensor>,
+    model_tensors: &HashMap<String, Tensor>,
     input: &Vec<Vec<f32>>,
 ) -> Vec<Vec<f32>> {
 
@@ -244,34 +244,98 @@ fn multi_head_attention(
         }
 
         // Line up heads and project back to embedding space
-        let proj_cols = proj_weight.shape[1] as usize;
-        let mut projected = vec![0.0f32; proj_cols];
+        let projected = project_to_embedding_space(proj_weight.shape[1] as usize, 
+            num_embeddings, proj_weight, proj_bias, &concatenated);
 
-        for output_idx in 0..proj_cols {
-            for input_idx in 0..num_embeddings {
-                projected[output_idx] +=
-                    concatenated[input_idx]
-                        * proj_weight.values[input_idx * proj_cols + output_idx];
-            }
-            projected[output_idx] += proj_bias.values[output_idx];
-        }
         output_rows.push(projected);
     }
 
     output_rows
 }
 
-// Softmax of a vector
+fn mlp(
+    layer_num: usize,
+    num_embeddings: usize,
+    model_tensors: &HashMap<String, Tensor>,
+    input: &[Vec<f32>],
+) -> Vec<Vec<f32>> {
+    let fc_weight = model_tensors
+        .get(&format!("h.{layer_num}.mlp.c_fc.weight"))
+        .unwrap();
+    let fc_bias = model_tensors
+        .get(&format!("h.{layer_num}.mlp.c_fc.bias"))
+        .unwrap();
+    let proj_weight = model_tensors
+        .get(&format!("h.{layer_num}.mlp.c_proj.weight"))
+        .unwrap();
+    let proj_bias = model_tensors
+        .get(&format!("h.{layer_num}.mlp.c_proj.bias"))
+        .unwrap();
+
+    assert_eq!(fc_weight.shape[0] as usize, num_embeddings);
+    let wide_dim = fc_weight.shape[1] as usize;
+    assert_eq!(wide_dim, 4 * num_embeddings);
+    assert_eq!(fc_bias.values.len(), wide_dim);
+    assert_eq!(proj_weight.shape[0] as usize, wide_dim);
+    assert_eq!(proj_weight.shape[1] as usize, num_embeddings);
+    assert_eq!(proj_bias.values.len(), num_embeddings);
+
+    input
+        .iter()
+        .map(|row| {
+            assert_eq!(row.len(), num_embeddings);
+
+            // MLP part
+            let mut wide = vec![0.0f32; wide_dim];
+            for wide_idx in 0..wide_dim {
+                for input_idx in 0..num_embeddings {
+                    wide[wide_idx] += row[input_idx]
+                        * fc_weight.values[input_idx * wide_dim + wide_idx];
+                }
+                wide[wide_idx] += fc_bias.values[wide_idx];
+                wide[wide_idx] = gelu(wide[wide_idx]);
+            }
+
+            // Project back to embedding space
+            project_to_embedding_space(num_embeddings, 
+            wide_dim, proj_weight, proj_bias, &wide)
+            
+        })
+        .collect()
+}
+
+fn project_to_embedding_space(
+    outer_index: usize,
+    inner_index: usize,
+    proj_weight: &Tensor,
+    proj_bias: &Tensor,
+    input: &[f32],
+) -> Vec<f32> {
+    
+    let mut projected = vec![0.0f32; outer_index];
+
+    for output_idx in 0..outer_index {
+        for input_idx in 0..inner_index {
+            projected[output_idx] +=
+                input[input_idx]
+                    * proj_weight.values[input_idx * outer_index + output_idx];
+        }
+        projected[output_idx] += proj_bias.values[output_idx];
+    }
+
+    projected
+}
+
+/*
+    Math functions
+*/
+
 fn softmax(x: Vec<f32>) -> Vec<f32> {
     let max = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let exp: Vec<f32> = x.iter().map(|&v| (v - max).exp()).collect(); // Subtract max for numerical stability
     let sum: f32 = exp.iter().sum();
     exp.iter().map(|&v| v / sum).collect()
 }
-
-/*
-    Layer norm implementation
-*/
 
 // GPT-2 layer norm formula: layer_norm(x) = (x - mean) / sqrt(variance + 0.00001) * weight + bias
 fn layer_norm(x: Vec<f32>, weight: &[f32], bias: &[f32]) -> Vec<f32> {
@@ -283,6 +347,11 @@ fn layer_norm(x: Vec<f32>, weight: &[f32], bias: &[f32]) -> Vec<f32> {
         .enumerate()
         .map(|(i, &v)| (v - mean) / (std) * weight[i] + bias[i])
         .collect()
+}
+
+fn gelu(x: f32) -> f32 {
+    // GELU formula: gelu(x) = 0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))
+    0.5 * x * (1.0 + ((2.0 / std::f32::consts::PI).sqrt() * (x + 0.044_715 * x.powi(3))).tanh())
 }
 
 
@@ -356,10 +425,16 @@ fn main() {
             let input = parse_input(&args[5]);
 
             // Compute attention output
-            let output = multi_head_attention(layer_num, num_heads, num_embeddings, tensors, &input);
+            let output = multi_head_attention(layer_num, num_heads, num_embeddings, &tensors, &input);
             println!("{}", serde_json::to_string(&output).unwrap());
         }
         "block" => {
+            /*
+             * GPT-2 block diagram
+             * row ─┬─► ln_1 ─► attention ─► + ─┬─► ln_2 ─► MLP ─► + ─► output
+                    │                        ▲  │                  ▲
+                    └────────────────────────┘  └──────────────────┘
+             */
             if args.len() < 6 {
                 eprintln!("Usage: {} block <model.safetensors> <config.json> <layer_num> <input.json>", args[0]);
                 process::exit(1);
@@ -373,24 +448,46 @@ fn main() {
             let input = parse_input(&args[5]);
 
             // Layer norm a copy of each row
-            let layer_norm_weight = tensors.get(&format!("h.{layer_num}.ln_1.weight")).unwrap();
-            let layer_norm_bias = tensors.get(&format!("h.{layer_num}.ln_1.bias")).unwrap();
+            let layer_norm_1_weight = tensors.get(&format!("h.{layer_num}.ln_1.weight")).unwrap();
+            let layer_norm_1_bias = tensors.get(&format!("h.{layer_num}.ln_1.bias")).unwrap();
 
+            // Clone needed
             let normalized_input: Vec<Vec<f32>> = input.iter()
-                .map(|row| layer_norm(row.clone(), &layer_norm_weight.values, &layer_norm_bias.values))
+                .map(|row| layer_norm(row.clone(), &layer_norm_1_weight.values, &layer_norm_1_bias.values))
                 .collect();
 
             // Compute attention output on normalized input
-            let attention = multi_head_attention(layer_num, num_heads, num_embeddings, tensors, &normalized_input);
+            let attention = multi_head_attention(layer_num, num_heads, num_embeddings, &tensors, &normalized_input);
 
-            let mut output = Vec::new();
+            let mut attention_output = Vec::new();
             for (i, row) in input.iter().enumerate() {
                 let mut new_row = Vec::new();
                 for j in 0..row.len() {
                     new_row.push(row[j] + attention[i][j]);
                 }
-                output.push(new_row);
+                attention_output.push(new_row);
             }
+
+            // Compute MLP output on the attention output
+            let layer_norm_2_weight = tensors.get(&format!("h.{layer_num}.ln_2.weight")).unwrap();
+            let layer_norm_2_bias = tensors.get(&format!("h.{layer_num}.ln_2.bias")).unwrap();
+
+            // Clone needed
+            let normalized_input_2: Vec<Vec<f32>> = attention_output.iter()
+                .map(|row| layer_norm(row.clone(), &layer_norm_2_weight.values, &layer_norm_2_bias.values))
+                .collect();
+
+            let mlp_projected_output =
+                mlp(layer_num, num_embeddings, &tensors, &normalized_input_2);
+
+            let output = mlp_projected_output.iter().enumerate().map(|(i, row)| {
+                let mut new_row = Vec::new();
+                for j in 0..row.len() {
+                    new_row.push(attention_output[i][j] + row[j]);
+                }
+                new_row
+            }).collect::<Vec<Vec<f32>>>();
+
             println!("{}", serde_json::to_string(&output).unwrap());
         }
         _ => {
@@ -419,7 +516,8 @@ mod tests {
     }
 
     fn create_test_model_basic(path: &str) {
-        let header = br#"{"a_tensor":{"dtype":"I32","shape":[5],"data_offsets":[24,44]},"z_tensor":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]}}"#;
+        let header = br#"{
+            "a_tensor":{"dtype":"I32","shape":[5],"data_offsets":[24,44]},"z_tensor":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]}}"#;
         let mut padded_header = header.to_vec();
         while !padded_header.len().is_multiple_of(8) {
             padded_header.push(b' ');
@@ -443,7 +541,22 @@ mod tests {
     }
 
     fn create_test_model_combined(path: &str) {
-        let header = br#"{"wte.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]},"wpe.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[16,32]},"h.0.attn.c_attn.weight":{"dtype":"F32","shape":[2,6],"data_offsets":[32,80]},"h.0.attn.c_attn.bias":{"dtype":"F32","shape":[6],"data_offsets":[80,104]},"h.0.attn.c_proj.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[104,120]},"h.0.attn.c_proj.bias":{"dtype":"F32","shape":[2],"data_offsets":[120,128]},"h.0.ln_1.weight":{"dtype":"F32","shape":[2],"data_offsets":[128,136]},"h.0.ln_1.bias":{"dtype":"F32","shape":[2],"data_offsets":[136,144]}}"#;
+        let header = br#"{
+            "wte.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]},
+            "wpe.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[16,32]},
+            "h.0.attn.c_attn.weight":{"dtype":"F32","shape":[2,6],"data_offsets":[32,80]},
+            "h.0.attn.c_attn.bias":{"dtype":"F32","shape":[6],"data_offsets":[80,104]},
+            "h.0.attn.c_proj.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[104,120]},
+            "h.0.attn.c_proj.bias":{"dtype":"F32","shape":[2],"data_offsets":[120,128]},
+            "h.0.ln_1.weight":{"dtype":"F32","shape":[2],"data_offsets":[128,136]},
+            "h.0.ln_1.bias":{"dtype":"F32","shape":[2],"data_offsets":[136,144]},
+            "h.0.ln_2.weight":{"dtype":"F32","shape":[2],"data_offsets":[144,152]},
+            "h.0.ln_2.bias":{"dtype":"F32","shape":[2],"data_offsets":[152,160]},
+            "h.0.mlp.c_fc.weight":{"dtype":"F32","shape":[2,8],"data_offsets":[160,224]},
+            "h.0.mlp.c_fc.bias":{"dtype":"F32","shape":[8],"data_offsets":[224,256]},
+            "h.0.mlp.c_proj.weight":{"dtype":"F32","shape":[8,2],"data_offsets":[256,320]},
+            "h.0.mlp.c_proj.bias":{"dtype":"F32","shape":[2],"data_offsets":[320,328]}
+            }"#;
         let mut padded_header = header.to_vec();
         while !padded_header.len().is_multiple_of(8) {
             padded_header.push(b' ');
@@ -460,6 +573,20 @@ mod tests {
             1.0, 0.0, 0.0, 1.0,
             0.0, 0.0,
             1.0, 1.0,
+            0.0, 0.0,
+            1.0, 1.0,
+            0.0, 0.0,
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            1.0, 0.0,
+            0.0, 1.0,
+            0.0, 0.0,
+            0.0, 0.0,
+            0.0, 0.0,
+            0.0, 0.0,
+            0.0, 0.0,
+            0.0, 0.0,
             0.0, 0.0,
         ] {
             data.extend_from_slice(&value.to_le_bytes());
@@ -588,8 +715,8 @@ mod tests {
 
         assert_eq!(block.len(), 1);
         assert_eq!(block[0].len(), 2);
-        assert!((block[0][0] - 0.0).abs() < 1e-4);
-        assert!((block[0][1] - 3.0).abs() < 1e-4);
+        assert!((block[0][0] - -0.158_788_19).abs() < 1e-4);
+        assert!((block[0][1] - 3.841_169_6).abs() < 1e-4);
     }
 
 }
