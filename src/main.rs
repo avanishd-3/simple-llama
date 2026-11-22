@@ -272,7 +272,7 @@ fn main() {
             println!("{}", serde_json::to_string(&embeddings).unwrap());
         }
         "attn" => {
-            // Single-head attention:
+            // Multi-head attention:
 
             if args.len() < 6 {
                 eprintln!("Usage: {} attn <model.safetensors> <config.json> <layer_num> <input.json>", args[0]);
