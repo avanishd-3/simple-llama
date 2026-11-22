@@ -406,6 +406,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    // Test lock to prevent concurrent test execution, since tests create files in the same directory.
+    // This is to prevent race condition test failures when running tests in parallel.
+    fn test_lock() -> MutexGuard<'static, ()> {
+        static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     fn create_test_model_basic(path: &str) {
         let header = br#"{"a_tensor":{"dtype":"I32","shape":[5],"data_offsets":[24,44]},"z_tensor":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]}}"#;
@@ -465,6 +476,7 @@ mod tests {
 
     #[test]
     fn test_load_tensors() {
+        let _guard = test_lock();
         create_test_model_basic("test/model.safetensors");
         let tensors = load_tensors("test/model.safetensors");
         assert_eq!(tensors.len(), 2);
@@ -482,6 +494,7 @@ mod tests {
 
     #[test]
     fn test_inspect_command() {
+        let _guard = test_lock();
         create_test_model_basic("test/model.safetensors");
         let output = process::Command::new("cargo")
             .args(["run", "--quiet", "--", "inspect", "test/model.safetensors"])
@@ -504,6 +517,7 @@ mod tests {
 
     #[test]
     fn test_embed() {
+        let _guard = test_lock();
         create_test_model_combined("test/test_model.safetensors");
         fs::write("test/ids.json", br#"[1, 0]"#).unwrap();
         let output = process::Command::new("cargo")
@@ -518,6 +532,7 @@ mod tests {
 
     #[test]
     fn test_attn() {
+        let _guard = test_lock();
         create_test_model_combined("test/test_model.safetensors");
         fs::write("test/attn_input.json", br#"[[1, 0],[0, 1]]"#).unwrap();
         fs::write("test/attn_config.json", br#"{"n_embd": 2, "n_head": 2, "n_layer": 1, "n_positions": 4, "vocab_size": 2}"#).unwrap();
@@ -548,6 +563,7 @@ mod tests {
 
     #[test]
     fn test_block() {
+        let _guard = test_lock();
         create_test_model_combined("test/test_model.safetensors");
         fs::write("test/block_input.json", br#"[[1, 2]]"#).unwrap();
         fs::write("test/block_config.json", br#"{"n_embd": 2, "n_head": 2, "n_layer": 1, "n_positions": 4, "vocab_size": 2}"#).unwrap();
