@@ -1,11 +1,9 @@
 use std::collections::HashMap;
-#[allow(unused_imports)]
 use std::env;
 use std::fs;
 use std::process;
 
 /// One table of numbers from a safetensors file.
-#[allow(dead_code)]
 struct Tensor {
     dtype: String,
     shape: Vec<u64>,
@@ -13,7 +11,6 @@ struct Tensor {
 }
 
 /// Reads every tensor in a safetensors file, with all of its numbers.
-#[allow(dead_code)]
 fn load_tensors(path: &str) -> HashMap<String, Tensor> {
     let file = fs::read(path).unwrap_or_else(|err| {
         eprintln!("failed to read {path}: {err}");
@@ -106,27 +103,42 @@ fn embed(id_path: &str, tensors: HashMap<String, Tensor>) -> Vec<Vec<f32>> {
     embeddings
 }
 
-// Single-head attention
-fn single_head_attention(
+// Multi-head attention
+// Can set n_heads = 1 in config to get single-head attention but all LLMs use multi-head attention.
+fn multi_head_attention(
     layer_num: usize,
+    num_heads: usize,
+    num_embeddings: usize,
     model_tensors: HashMap<String, Tensor>,
     input: &Vec<Vec<f32>>,
 ) -> Vec<Vec<f32>> {
 
+    // Weights and biases
     let attn_weight = model_tensors.get(&format!("h.{layer_num}.attn.c_attn.weight")).unwrap();
     let attn_bias = model_tensors.get(&format!("h.{layer_num}.attn.c_attn.bias")).unwrap();
     let proj_weight = model_tensors.get(&format!("h.{layer_num}.attn.c_proj.weight")).unwrap();
     let proj_bias = model_tensors.get(&format!("h.{layer_num}.attn.c_proj.bias")).unwrap();
+
+    // Validate shapes
     let input_dim = attn_weight.shape[0] as usize;
     let qkv_dim = attn_weight.shape[1] as usize;
-    assert_eq!(qkv_dim % 3, 0);
-    let head_dim = qkv_dim / 3;
-    let mut queries = Vec::new();
-    let mut keys = Vec::new();
-    let mut values = Vec::new();
+    assert_eq!(input_dim, num_embeddings);
+    assert_eq!(qkv_dim, 3 * num_embeddings);
+    assert_eq!(num_embeddings % num_heads, 0);
+    assert_eq!(proj_weight.shape[0] as usize, num_embeddings);
+    assert_eq!(proj_bias.values.len(), proj_weight.shape[1] as usize);
+
+    let head_dim = num_embeddings / num_heads;
+
+    // Q, K, V vectors for each position in the input
+    let mut queries: Vec<Vec<f32>> = Vec::new();
+    let mut keys: Vec<Vec<f32>> = Vec::new();
+    let mut values: Vec<Vec<f32>> = Vec::new();
 
     for input_vector in input {
-        // Compute Q, K, V for this input vector by multiplying with the attention weight and adding the attention bias
+        assert_eq!(input_vector.len(), input_dim);
+
+        // Compute Q, K, V for each head
         let mut qkv = vec![0.0f32; qkv_dim];
         for output_idx in 0..qkv_dim {
             for input_idx in 0..input_dim {
@@ -136,43 +148,58 @@ fn single_head_attention(
             }
             qkv[output_idx] += attn_bias.values[output_idx];
         }
-        queries.push(qkv[0..head_dim].to_vec());
-        keys.push(qkv[head_dim..2 * head_dim].to_vec());
-        values.push(qkv[2 * head_dim..].to_vec());
+
+        let per_section = qkv_dim / 3;
+        let q = qkv[0..per_section].to_vec();
+        let k = qkv[per_section..2 * per_section].to_vec();
+        let v = qkv[2 * per_section..qkv_dim].to_vec();
+        queries.push(q);
+        keys.push(k);
+        values.push(v);
     }
 
     let scale = (head_dim as f32).sqrt();
     let mut output_rows = Vec::new();
 
+    // Attention formula: attention = softmax(Q * K^T / sqrt(d_k)) * V
+    // Compute the attention weights for each position
+    
     for position in 0..input.len() {
-        // Score for this position is the dot product of the query at this position with all keys up to this position, divided by sqrt(head_dim)
-        let mut scores = Vec::new();
-        for earlier in 0..=position {
-            let mut score = 0.0f32;
-            for dim in 0..head_dim {
-                score += queries[position][dim] * keys[earlier][dim];
-            }
-            scores.push(score / scale);
-        }
+        let mut concatenated = Vec::with_capacity(num_embeddings);
 
-        // Softmax the scores to get weights
-        let weights = softmax(scores);
+        // For each head, compute attention weights
+        for head in 0..num_heads {
+            let head_start = head * head_dim;
+            let mut scores = Vec::new();
 
-        // Compute the attended value for this position as the weighted sum of the values up to this position
-        let mut attended = vec![0.0f32; head_dim];
-        for dim in 0..head_dim {
             for earlier in 0..=position {
-                attended[dim] += weights[earlier] * values[earlier][dim];
+                let mut score = 0.0f32;
+                for dim in 0..head_dim {
+                    score += queries[position][head_start + dim]
+                        * keys[earlier][head_start + dim];
+                }
+                scores.push(score / scale);
+            }
+
+            let weights = softmax(scores);
+
+            for dim in 0..head_dim {
+                let mut sum = 0.0f32;
+                for earlier in 0..=position {
+                    sum += weights[earlier] * values[earlier][head_start + dim];
+                }
+                concatenated.push(sum);
             }
         }
 
-        // Multiply the attended value by the projection weight and add the projection bias to get the final output for this position
+        // Line up heads and project back to embedding space
         let proj_cols = proj_weight.shape[1] as usize;
         let mut projected = vec![0.0f32; proj_cols];
+
         for output_idx in 0..proj_cols {
-            for input_idx in 0..head_dim {
+            for input_idx in 0..num_embeddings {
                 projected[output_idx] +=
-                    attended[input_idx]
+                    concatenated[input_idx]
                         * proj_weight.values[input_idx * proj_cols + output_idx];
             }
             projected[output_idx] += proj_bias.values[output_idx];
@@ -254,6 +281,27 @@ fn main() {
             
             let tensors = load_tensors(&args[2]);
 
+            // Get number of heads and number of embeddings from config.json
+            let config_path = &args[3];
+            let config_json = fs::read_to_string(config_path).unwrap_or_else(|err| {
+                eprintln!("failed to read {config_path}: {err}");
+                process::exit(1);
+            });
+            let config: serde_json::Value = serde_json::from_str(&config_json).unwrap_or_else(|err| {
+                eprintln!("failed to parse {config_path}: {err}");
+                process::exit(1);
+            });
+
+            let num_heads = config["n_head"].as_u64().unwrap_or_else(|| {
+                eprintln!("failed to get n_heads from {config_path}");
+                process::exit(1);
+            }) as usize;
+
+            let num_embeddings = config["n_embd"].as_u64().unwrap_or_else(|| {
+                eprintln!("failed to get n_embd from {config_path}");
+                process::exit(1);
+            }) as usize;
+
             // Layer to use for attention
             let layer_num = &args[4].parse::<usize>().unwrap_or_else(|err| {
                 eprintln!("failed to parse layer number: {err}");
@@ -273,7 +321,7 @@ fn main() {
             });
 
             // Compute attention output
-            let output = single_head_attention(*layer_num, tensors, &input);
+            let output = multi_head_attention(*layer_num, num_heads, num_embeddings, tensors, &input);
             println!("{}", serde_json::to_string(&output).unwrap());
         }
         _ => {
@@ -337,14 +385,20 @@ mod tests {
     }
 
     fn create_test_model_attn(path: &str) {
-        let header = br#"{"h.0.attn.c_attn.weight":{"dtype":"F32","shape":[1,3],"data_offsets":[0,12]},"h.0.attn.c_attn.bias":{"dtype":"F32","shape":[3],"data_offsets":[12,24]},"h.0.attn.c_proj.weight":{"dtype":"F32","shape":[1,1],"data_offsets":[24,28]},"h.0.attn.c_proj.bias":{"dtype":"F32","shape":[1],"data_offsets":[28,32]}}"#;
+        let header = br#"{"h.0.attn.c_attn.weight":{"dtype":"F32","shape":[2,6],"data_offsets":[0,48]},"h.0.attn.c_attn.bias":{"dtype":"F32","shape":[6],"data_offsets":[48,72]},"h.0.attn.c_proj.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[72,88]},"h.0.attn.c_proj.bias":{"dtype":"F32","shape":[2],"data_offsets":[88,96]}}"#;
         let mut padded_header = header.to_vec();
         while padded_header.len() % 8 != 0 {
             padded_header.push(b' ');
         }
 
         let mut data = Vec::new();
-        for value in [1.0f32, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        for value in [
+            1.0f32, 0.0, 1.0, 0.0, 1.0, 0.0,
+            0.0, 1.0, 0.0, 1.0, 0.0, 1.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            1.0, 0.0, 0.0, 1.0,
+            0.0, 0.0,
+        ] {
             data.extend_from_slice(&value.to_le_bytes());
         }
 
@@ -412,8 +466,8 @@ mod tests {
     #[test]
     fn test_attn() {
         create_test_model_attn("test/attn_model.safetensors");
-        fs::write("test/attn_input.json", br#"[[1],[2]]"#).unwrap();
-        fs::write("test/attn_config.json", br#"{}"#).unwrap();
+        fs::write("test/attn_input.json", br#"[[1, 0],[0, 1]]"#).unwrap();
+        fs::write("test/attn_config.json", br#"{"n_embd": 2, "n_head": 2, "n_layer": 1, "n_positions": 4, "vocab_size": 2}"#).unwrap();
 
         let output = process::Command::new("cargo")
             .args(&[
@@ -432,8 +486,11 @@ mod tests {
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let attention: Vec<Vec<f32>> = serde_json::from_str(&stdout).unwrap();
-        assert_eq!(attention[0], vec![1.0]);
-        assert!((attention[1][0] - 1.8807971).abs() < 1e-6);
+        assert!(attention[0][0] == 1.0);
+        assert!(attention[0][1] == 0.0);
+
+        assert!(attention[1][0] == 0.5);
+        assert!((attention[1][1] - 0.7310585786300049).abs() < 1e-6);
     }
 
 }
