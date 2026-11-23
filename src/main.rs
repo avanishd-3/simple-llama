@@ -270,7 +270,7 @@ fn multi_head_attention_cached(
             cache.keys[layer_num][head].push(k[head_start..head_start + head_dim].to_vec());
             cache.values[layer_num][head].push(v[head_start..head_start + head_dim].to_vec());
 
-            let mut scores = Vec::new();
+            let mut scores = Vec::with_capacity(cache.keys[layer_num][head].len());
             cache.keys[layer_num][head].iter().for_each(|key| {
                 let score = dot_product(
                     &q[head_start..head_start + head_dim],
@@ -283,13 +283,13 @@ fn multi_head_attention_cached(
             let weights = softmax(scores);
 
             // Use cached values to compute the weighted sum for this head
-            for dim in 0..head_dim {
+            (0..head_dim).for_each(|dim| {
                 let mut sum = 0.0f32;
-                for (position, value) in cache.values[layer_num][head].iter().enumerate() {
+                cache.values[layer_num][head].iter().enumerate().for_each(|(position, value)| {
                     sum += weights[position] * value[dim];
-                }
+                });
                 concatenated.push(sum);
-            }
+            });
         }
 
         // Line up heads and project back to embedding space
@@ -398,14 +398,16 @@ fn block_cached(
         cache,
     );
 
-    let mut attention_output = Vec::new();
-    for (i, row) in input.iter().enumerate() {
-        let mut new_row = Vec::new();
-        for j in 0..row.len() {
+    let mut attention_output = Vec::with_capacity(attention.len());
+
+    input.iter().enumerate().for_each(|(i, row)| {
+        let row_len = row.len();
+        let mut new_row = Vec::with_capacity(row_len);
+        (0..row_len).for_each(|j| {
             new_row.push(row[j] + attention[i][j]);
-        }
+        });
         attention_output.push(new_row);
-    }
+    });
 
     // Compute MLP output on the attention output
     let layer_norm_2_weight = tensors.get(&format!("h.{layer_num}.ln_2.weight")).unwrap();
@@ -421,10 +423,12 @@ fn block_cached(
 
     // Returns
     mlp_projected_output.iter().enumerate().map(|(i, row)| {
-        let mut new_row = Vec::new();
-        for j in 0..row.len() {
+        let row_len = row.len();
+        let mut new_row = Vec::with_capacity(row_len);
+        (0..row_len).for_each(|j| {
             new_row.push(attention_output[i][j] + row[j]);
-        }
+        });
+
         new_row
     }).collect::<Vec<Vec<f32>>>()
 }
@@ -659,8 +663,6 @@ fn gelu(x: f32) -> f32 {
     // GELU formula: gelu(x) = 0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))
     0.5 * x * (1.0 + ((2.0 / std::f32::consts::PI).sqrt() * (x + 0.044_715 * x.powi(3))).tanh())
 }
-
-
 
 
 
