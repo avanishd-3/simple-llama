@@ -172,7 +172,15 @@ fn parse_ids(path: &str) -> Vec<usize> {
 
 // Turn each token into an embedding
 fn embed(ids: &[usize], tensors: &HashMap<String, Tensor>) -> Vec<Vec<f32>> {
+    embed_from_position(ids, tensors, 0)
+}
 
+// Turn each token into an embedding, starting at a given position (for positional embeddings)
+fn embed_from_position(
+    ids: &[usize],
+    tensors: &HashMap<String, Tensor>,
+    start_position: usize,
+) -> Vec<Vec<f32>> {
     // Get wte and wpe from model.safetensors
     let wte = tensors.get("wte.weight").unwrap();
     let wpe = tensors.get("wpe.weight").unwrap();
@@ -182,9 +190,16 @@ fn embed(ids: &[usize], tensors: &HashMap<String, Tensor>) -> Vec<Vec<f32>> {
         .iter()
         .enumerate()
         .map(|(i, &id)| {
-            let wte_row = &wte.values[(id * wte.shape[1] as usize)..((id + 1) * wte.shape[1] as usize)];
-            let wpe_row = &wpe.values[(i * wpe.shape[1] as usize)..((i + 1) * wpe.shape[1] as usize)];
-            wte_row.iter().zip(wpe_row.iter()).map(|(a, b)| a + b).collect()
+            let wte_row =
+                &wte.values[(id * wte.shape[1] as usize)..((id + 1) * wte.shape[1] as usize)];
+            let position = start_position + i;
+            let wpe_row = &wpe.values
+                [(position * wpe.shape[1] as usize)..((position + 1) * wpe.shape[1] as usize)];
+            wte_row
+                .iter()
+                .zip(wpe_row.iter())
+                .map(|(a, b)| a + b)
+                .collect()
         })
         .collect();
 
@@ -446,13 +461,33 @@ fn logits_with_cache(
     ids: &[usize],
     cache: &mut KVCache,
 ) -> Vec<f32> {
+    logits_with_cache_from_position(
+        tensors,
+        num_layers,
+        num_heads,
+        num_embeddings,
+        ids,
+        0,
+        cache,
+    )
+}
+
+fn logits_with_cache_from_position(
+    tensors: &HashMap<String, Tensor>,
+    num_layers: usize,
+    num_heads: usize,
+    num_embeddings: usize,
+    ids: &[usize],
+    start_position: usize,
+    cache: &mut KVCache,
+) -> Vec<f32> {
     let final_ln_weight = tensors.get("ln_f.weight").unwrap();
     let final_ln_bias = tensors.get("ln_f.bias").unwrap();
 
     assert_eq!(final_ln_weight.values.len(), num_embeddings);
     assert_eq!(final_ln_bias.values.len(), num_embeddings);
 
-    let mut rows = embed(ids, tensors);
+    let mut rows = embed_from_position(ids, tensors, start_position);
     for layer in 0..num_layers {
         rows = block_cached(
             tensors,
@@ -531,6 +566,7 @@ fn generate_with_rng(
 
      /*
         * Generate new tokens using top-p sampling.
+        * Use greedy decode when top_p = 0.0 (mainly for testing)
         * GPT-2 technically did top-k sampling but top-p is more common now.
         *
         * Pseudocode: 
@@ -553,13 +589,15 @@ fn generate_with_rng(
 
     for _ in 0..count {
         // Only extend the cache with new tokens
+        // Calculate embedding only for the last generated token, and then run the block for that token only
         let logits = if let Some(last) = last_generated {
-            logits_with_cache(
+            logits_with_cache_from_position(
                 tensors,
                 model_config.num_layers,
                 model_config.num_heads,
                 model_config.num_embeddings,
                 &[last],
+                ids.len() - 1,
                 &mut cache,
             )
         } else {
@@ -573,33 +611,42 @@ fn generate_with_rng(
             )
         };
         let scores: Vec<f32> = softmax(logits.iter().map(|&x| x / temperature).collect());
-        let mut order: Vec<usize> = (0..scores.len()).collect();
-        order.sort_by(|&a, &b| {
-            scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b))
-        });
-
-        let mut cumulative = 0.0;
-        let kept_len = order
-            .iter()
-            .position(|&id| {
-                cumulative += scores[id];
-                cumulative >= top_p
+        let best = if top_p == 0.0 {
+            // Greedy decode (i.e., pick the highest probability token)
+            (1..scores.len()).fold(0, |best, id| {
+                let comparison = scores[id].total_cmp(&scores[best]);
+                if comparison.is_gt() || (comparison.is_eq() && id < best) {
+                    id
+                } else {
+                    best
+                }
             })
-            .map(|index| index + 1)
-            .unwrap_or(order.len().max(1)); // Should not hit the or case
-        let kept = &order[..kept_len];
-        let kept_p_sum: f32 = kept.iter().map(|&id| scores[id]).sum();
+        } else {
+            let mut order: Vec<usize> = (0..scores.len()).collect();
+            order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
 
-        let r = rng.random::<f32>();
-        let mut cumulative_kept = 0.0;
-        let best = kept
-            .iter()
-            .copied()
-            .find(|&id| {
-                cumulative_kept += scores[id] / kept_p_sum;
-                cumulative_kept >= r
-            })
-            .unwrap_or(kept[kept.len() - 1]); // Should not hit the or case
+            let mut cumulative = 0.0;
+            let kept_len = order
+                .iter()
+                .position(|&id| {
+                    cumulative += scores[id];
+                    cumulative >= top_p
+                })
+                .map(|index| index + 1)
+                .unwrap_or(order.len().max(1)); // Should not hit the or case
+            let kept = &order[..kept_len];
+            let kept_p_sum: f32 = kept.iter().map(|&id| scores[id]).sum();
+
+            let r = rng.random::<f32>();
+            let mut cumulative_kept = 0.0;
+            kept.iter()
+                .copied()
+                .find(|&id| {
+                    cumulative_kept += scores[id] / kept_p_sum;
+                    cumulative_kept >= r
+                })
+                .unwrap_or(kept[kept.len() - 1]) // Should not hit the or case
+        };
 
         ids.push(best); // Need to keep track of the full sequence for the next logits calculation
         new_ids.push(best);
@@ -888,27 +935,11 @@ mod tests {
             data.extend_from_slice(&value.to_le_bytes());
         }
         for value in [
-            1.0f32, 0.0, 1.0, 0.0, 1.0, 0.0,
-            0.0, 1.0, 0.0, 1.0, 0.0, 1.0,
+            1.0f32, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-            1.0, 0.0, 0.0, 1.0,
-            0.0, 0.0,
-            1.0, 1.0,
-            0.0, 0.0,
-            1.0, 1.0,
-            0.0, 0.0,
-            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-            1.0, 0.0,
-            0.0, 1.0,
-            0.0, 0.0,
-            0.0, 0.0,
-            0.0, 0.0,
-            0.0, 0.0,
-            0.0, 0.0,
-            0.0, 0.0,
-            0.0, 0.0,
         ] {
             data.extend_from_slice(&value.to_le_bytes());
         }
@@ -1184,4 +1215,68 @@ mod tests {
         assert_eq!(generated, vec![1, 1, 1]);
     }
 
+    #[test]
+    fn test_generate_greedy_top_p_zero() {
+        let _guard = test_lock();
+        create_test_model_logits("test/generate_model.safetensors");
+        let tensors = load_tensors("test/generate_model.safetensors");
+        let mut rng = StdRng::seed_from_u64(42);
+
+        let model_config = GPT2Config {
+            num_layers: 1,
+            num_heads: 2,
+            num_embeddings: 2,
+        };
+
+        let generated = generate_with_rng(&tensors, model_config, &[0], 3, 1.0, 0.0, &mut rng);
+
+        assert_eq!(generated, vec![1, 1, 1]);
+    }
+
+    #[test]
+    fn test_generate_uses_absolute_position_embeddings() {
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "wte.weight".to_string(),
+            Tensor {
+                dtype: "F32".to_string(),
+                shape: vec![2, 2],
+                values: vec![1.0, 0.0, 0.0, 1.0],
+            },
+        );
+        tensors.insert(
+            "wpe.weight".to_string(),
+            Tensor {
+                dtype: "F32".to_string(),
+                shape: vec![3, 2],
+                values: vec![0.0, 0.0, 2.0, 0.0, 0.0, 0.0],
+            },
+        );
+        tensors.insert(
+            "ln_f.weight".to_string(),
+            Tensor {
+                dtype: "F32".to_string(),
+                shape: vec![2],
+                values: vec![1.0, 1.0],
+            },
+        );
+        tensors.insert(
+            "ln_f.bias".to_string(),
+            Tensor {
+                dtype: "F32".to_string(),
+                shape: vec![2],
+                values: vec![0.0, 0.0],
+            },
+        );
+
+        let config = GPT2Config {
+            num_layers: 0,
+            num_heads: 1,
+            num_embeddings: 2,
+        };
+        let mut rng = StdRng::seed_from_u64(42);
+        let generated = generate_with_rng(&tensors, config, &[1], 2, 1.0, 1.0, &mut rng);
+
+        assert_eq!(generated, vec![1, 0]);
+    }
 }
