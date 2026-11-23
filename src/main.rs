@@ -2,12 +2,21 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::process;
+use rand::RngExt;
 
 // One table of numbers from a safetensors file.
 struct Tensor {
     dtype: String,
     shape: Vec<u64>,
     values: Vec<f32>,
+}
+
+// Model configuration parameters
+// GPT-2 config also has "n_positions" and "vocab_size" but we don't need them for inference.
+struct GPT2Config {
+    num_heads: usize,
+    num_embeddings: usize,
+    num_layers: usize,
 }
 
 /*
@@ -77,7 +86,7 @@ fn load_tensors(path: &str) -> HashMap<String, Tensor> {
     tensors
 }
 
-fn parse_config(path: &str) -> (usize, usize, usize) {
+fn parse_config(path: &str) -> GPT2Config {
     let config_json = fs::read_to_string(path).unwrap_or_else(|err| {
         eprintln!("failed to read {path}: {err}");
         process::exit(1);
@@ -102,7 +111,11 @@ fn parse_config(path: &str) -> (usize, usize, usize) {
         process::exit(1);
     }) as usize;
 
-    (num_heads, num_embeddings, num_layers)
+    GPT2Config {
+        num_heads,
+        num_embeddings,
+        num_layers,
+    }
 }
 
 fn parse_layer_num(layer_num_str: &str) -> usize {
@@ -126,17 +139,22 @@ fn parse_input(path: &str) -> Vec<Vec<f32>> {
     input
 }
 
-// Turn each token into an embedding
-fn embed(id_path: &str, tensors: &HashMap<String, Tensor>) -> Vec<Vec<f32>> {
-    // Load ids from ids.json
-    let ids_json = fs::read_to_string(id_path).unwrap_or_else(|err| {
-        eprintln!("failed to read {id_path}: {err}");
+fn parse_ids(path: &str) -> Vec<usize> {
+    let ids_json = fs::read_to_string(path).unwrap_or_else(|err| {
+        eprintln!("failed to read {path}: {err}");
         process::exit(1);
     });
+
     let ids: Vec<usize> = serde_json::from_str(&ids_json).unwrap_or_else(|err| {
-        eprintln!("failed to parse {id_path}: {err}");
+        eprintln!("failed to parse {path}: {err}");
         process::exit(1);
     });
+
+    ids
+}
+
+// Turn each token into an embedding
+fn embed(ids: &[usize], tensors: &HashMap<String, Tensor>) -> Vec<Vec<f32>> {
 
     // Get wte and wpe from model.safetensors
     let wte = tensors.get("wte.weight").unwrap();
@@ -312,6 +330,13 @@ fn block(
     num_heads: usize,
     num_embeddings: usize
 ) -> Vec<Vec<f32>> {
+    /*
+        * GPT-2 block diagram
+        * row ─┬─► ln_1 ─► attention ─► + ─┬─► ln_2 ─► MLP ─► + ─► output
+            │                        ▲  │                  ▲
+            └────────────────────────┘  └──────────────────┘
+    */
+
     // Layer norm a copy of each row
     let layer_norm_1_weight = tensors.get(&format!("h.{layer_num}.ln_1.weight")).unwrap();
     let layer_norm_1_bias = tensors.get(&format!("h.{layer_num}.ln_1.bias")).unwrap();
@@ -353,6 +378,141 @@ fn block(
         }
         new_row
     }).collect::<Vec<Vec<f32>>>()
+}
+
+fn logits(tensors: &HashMap<String, Tensor>, num_layers: usize, num_heads: usize, num_embeddings: usize, ids: &[usize]) -> Vec<f32> {
+    let final_ln_weight = tensors.get("ln_f.weight").unwrap();
+    let final_ln_bias = tensors.get("ln_f.bias").unwrap();
+
+    assert_eq!(final_ln_weight.values.len(), num_embeddings);
+    assert_eq!(final_ln_bias.values.len(), num_embeddings);
+
+    let mut rows = embed(ids, tensors);
+    for layer in 0..num_layers {
+        rows = block(tensors, &rows, layer, num_heads, num_embeddings);
+    }
+
+    /*
+        * Compute the logits for the given input.
+        * Pseudocode:
+        *    rows = embedding of ids.json
+        *    for each leyaer from 0 to n_layer - 1:
+        *         rows = block(rows)
+        * 
+        *    last = layer_norm(last_row, ln_f.weight, ln_f.bias)
+        *    
+        *    for each token t:
+        *      logit[t] = dot(last, wte.weight[t])
+        */
+
+    // Final layer norm on the last row
+    let last_row = rows.last().unwrap();
+    let last = layer_norm(last_row.clone(), &final_ln_weight.values, &final_ln_bias.values);
+
+    // Logit calc
+    let wte = tensors.get("wte.weight").unwrap();
+    let mut logits = vec![0.0f32; wte.shape[0] as usize];
+
+    for t in 0..wte.shape[0] as usize {
+        let logit = dot_product(
+            &last,
+            &wte.values[t * num_embeddings..(t + 1) * num_embeddings],
+        );
+        logits[t] = logit;
+    }
+
+    logits
+}
+
+fn generate(
+    tensors: &HashMap<String, Tensor>,
+    model_config: GPT2Config,
+    initial_ids: &[usize],
+    count: usize,
+    temperature: f32,
+    top_p: f32,
+) -> Vec<usize> {
+    generate_with_rng(
+        tensors,
+        model_config,
+        initial_ids,
+        count,
+        temperature,
+        top_p,
+        &mut rand::rng(), // Use the default random number generator in actual use, but allow for a custom RNG in tests for reproducibility
+    )
+}
+
+fn generate_with_rng(
+    tensors: &HashMap<String, Tensor>,
+    model_config: GPT2Config,
+    initial_ids: &[usize],
+    count: usize,
+    temperature: f32,
+    top_p: f32,
+    rng: &mut impl rand::Rng, // Allow for a custom RNG in tests for reproducibility
+) -> Vec<usize> {
+    let mut ids = initial_ids.to_vec();
+    let mut new_ids = Vec::with_capacity(count);
+
+     /*
+        * Generate new tokens using top-p sampling.
+        * GPT-2 technically did top-k sampling but top-p is more common now.
+        *
+        * Pseudocode: 
+        * repeat count times:
+        *     p = softmax(logits / temperature)
+        *     order = token ids sorted by p in descending order, the lower id on a tie
+        *     kept = shortest start of order whose p adds up to >= top_p
+        *     divide = each kept p by the sum of kept p's (normalization)
+        * 
+        *     r = rand(0, 1)  
+        *     total = 0
+        *     for each id in kept (in order):
+        *        total += p[id]
+        *        if total > r:
+        *           best = id
+        *           break
+        * 
+        *     append best to ids, and to the new ids
+    */
+
+    for _ in 0..count {
+        let logits = logits(tensors, model_config.num_layers, model_config.num_heads, model_config.num_embeddings, &ids);
+        let scores: Vec<f32> = softmax(logits.iter().map(|&x| x / temperature).collect());
+        let mut order: Vec<usize> = (0..scores.len()).collect();
+        order.sort_by(|&a, &b| {
+            scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b))
+        });
+
+        let mut cumulative = 0.0;
+        let kept_len = order
+            .iter()
+            .position(|&id| {
+                cumulative += scores[id];
+                cumulative >= top_p
+            })
+            .map(|index| index + 1)
+            .unwrap_or(order.len().max(1)); // Should not hit the or case
+        let kept = &order[..kept_len];
+        let kept_p_sum: f32 = kept.iter().map(|&id| scores[id]).sum();
+
+        let r = rng.random::<f32>();
+        let mut cumulative_kept = 0.0;
+        let best = kept
+            .iter()
+            .copied()
+            .find(|&id| {
+                cumulative_kept += scores[id] / kept_p_sum;
+                cumulative_kept >= r
+            })
+            .unwrap_or(kept[kept.len() - 1]); // Should not hit the or case
+
+        ids.push(best); // Need to keep track of the full sequence for the next logits calculation
+        new_ids.push(best);
+    }
+
+    new_ids
 }
 
 fn project_to_embedding_space(
@@ -461,8 +621,8 @@ fn main() {
                 process::exit(1);
             }
             let tensors = load_tensors(&args[2]);
-            let id_path = &args[3];
-            let embeddings = embed(id_path, &tensors);
+            let ids = parse_ids(&args[3]);
+            let embeddings = embed(&ids, &tensors);
             println!("{}", serde_json::to_string(&embeddings).unwrap());
         }
         "attn" => {
@@ -476,21 +636,15 @@ fn main() {
             let tensors = load_tensors(&args[2]);
 
             // Parse all relevant stuff from files
-            let (num_heads, num_embeddings, _) = parse_config(&args[3]);
+            let model_config = parse_config(&args[3]);
             let layer_num = parse_layer_num(&args[4]);
             let input = parse_input(&args[5]);
 
             // Compute attention output
-            let output = multi_head_attention(layer_num, num_heads, num_embeddings, &tensors, &input);
+            let output = multi_head_attention(layer_num, model_config.num_heads, model_config.num_embeddings, &tensors, &input);
             println!("{}", serde_json::to_string(&output).unwrap());
         }
         "block" => {
-            /*
-             * GPT-2 block diagram
-             * row ─┬─► ln_1 ─► attention ─► + ─┬─► ln_2 ─► MLP ─► + ─► output
-                    │                        ▲  │                  ▲
-                    └────────────────────────┘  └──────────────────┘
-             */
             if args.len() < 6 {
                 eprintln!("Usage: {} block <model.safetensors> <config.json> <layer_num> <input.json>", args[0]);
                 process::exit(1);
@@ -499,12 +653,12 @@ fn main() {
             let tensors = load_tensors(&args[2]);
 
             // Parse all relevant stuff from files
-            let (num_heads, num_embeddings, _) = parse_config(&args[3]);
+            let model_config = parse_config(&args[3]);
             let layer_num = parse_layer_num(&args[4]);
             let input = parse_input(&args[5]);
 
             // Returns the output of the block
-            let output = block(&tensors, &input, layer_num, num_heads, num_embeddings);
+            let output = block(&tensors, &input, layer_num, model_config.num_heads, model_config.num_embeddings);
             println!("{}", serde_json::to_string(&output).unwrap());
         },
         "logits" => {
@@ -516,49 +670,53 @@ fn main() {
             let tensors = load_tensors(&args[2]);
 
             // Parse all relevant stuff from files
-            let (num_heads, num_embeddings, num_layers) = parse_config(&args[3]);
+            let model_config = parse_config(&args[3]);
 
-            let final_ln_weight = tensors.get("ln_f.weight").unwrap();
-            let final_ln_bias = tensors.get("ln_f.bias").unwrap();
-
-            assert_eq!(final_ln_weight.values.len(), num_embeddings);
-            assert_eq!(final_ln_bias.values.len(), num_embeddings);
-
-            let mut rows = embed(&args[4], &tensors);
-            for layer in 0..num_layers {
-                rows = block(&tensors, &rows, layer, num_heads, num_embeddings);
-            }
-
-            /*
-             * Compute the logits for the given input.
-             * Pseudocode:
-             *    rows = embedding of ids.json
-             *    for each leyaer from 0 to n_layer - 1:
-             *         rows = block(rows)
-             * 
-             *    last = layer_norm(last_row, ln_f.weight, ln_f.bias)
-             *    
-             *    for each token t:
-             *      logit[t] = dot(last, wte.weight[t])
-             */
-
-            // Final layer norm on the last row
-            let last_row = rows.last().unwrap();
-            let last = layer_norm(last_row.clone(), &final_ln_weight.values, &final_ln_bias.values);
-
-            // Logit calc
-            let wte = tensors.get("wte.weight").unwrap();
-            let mut logits = vec![0.0f32; wte.shape[0] as usize];
-
-            for t in 0..wte.shape[0] as usize {
-                let logit = dot_product(
-                    &last,
-                    &wte.values[t * num_embeddings..(t + 1) * num_embeddings],
-                );
-                logits[t] = logit;
-            }
+            let ids = parse_ids(&args[4]);
+            let logits = logits(&tensors, model_config.num_layers, model_config.num_heads, model_config.num_embeddings, &ids);
 
             println!("{}", serde_json::to_string(&logits).unwrap());
+        }
+        "generate" => {
+            if args.len() < 6 {
+                eprintln!("Usage: {} generate <model.safetensors> <config.json> <ids.json> <tokens.json>", args[0]);
+                process::exit(1);
+            }
+
+            let tensors = load_tensors(&args[2]);
+
+            // Parse all relevant stuff from files
+            let model_config = parse_config(&args[3]);
+
+            let token_json = fs::read_to_string(&args[5]).unwrap_or_else(|err| {
+                eprintln!("failed to read {}: {err}", args[5]);
+                process::exit(1);
+            });
+            let tokens: serde_json::Value = serde_json::from_str(&token_json).unwrap_or_else(|err| {
+                eprintln!("failed to parse {}: {err}", args[5]);
+                process::exit(1);
+            });
+
+            // Check if token contains temperature (it may not, so don't fail if it doesn't)
+            let temperature = tokens["temperature"].as_f64().unwrap_or(1.0) as f32;
+
+            let top_p = tokens["top_p"].as_f64().unwrap_or(1.0) as f32; // Default to 1 b/c 1 filters nothing out, so it's a no-op
+
+            let count = tokens["count"].as_u64().unwrap_or_else(|| {
+                eprintln!("failed to get n_heads from {}", args[5]);
+                process::exit(1);
+            }) as usize;
+
+            let ids = parse_ids(&args[4]);
+            let generated = generate(
+                &tensors,
+                model_config,
+                &ids,
+                count,
+                temperature,
+                top_p,
+            );
+            println!("{}", serde_json::to_string(&generated).unwrap());
         }
         _ => {
             eprintln!("Unknown command {}", args[1]);
@@ -573,6 +731,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{SeedableRng, rngs::StdRng};
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
     // Test lock to prevent concurrent test execution, since tests create files in the same directory.
@@ -674,21 +833,21 @@ mod tests {
     fn create_test_model_logits(path: &str) {
         let header = br#"{
             "wte.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]},
-            "wpe.weight":{"dtype":"F32","shape":[1,2],"data_offsets":[16,24]},
-            "h.0.ln_1.weight":{"dtype":"F32","shape":[2],"data_offsets":[24,32]},
-            "h.0.ln_1.bias":{"dtype":"F32","shape":[2],"data_offsets":[32,40]},
-            "h.0.attn.c_attn.weight":{"dtype":"F32","shape":[2,6],"data_offsets":[40,88]},
-            "h.0.attn.c_attn.bias":{"dtype":"F32","shape":[6],"data_offsets":[88,112]},
-            "h.0.attn.c_proj.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[112,128]},
-            "h.0.attn.c_proj.bias":{"dtype":"F32","shape":[2],"data_offsets":[128,136]},
-            "h.0.ln_2.weight":{"dtype":"F32","shape":[2],"data_offsets":[136,144]},
-            "h.0.ln_2.bias":{"dtype":"F32","shape":[2],"data_offsets":[144,152]},
-            "h.0.mlp.c_fc.weight":{"dtype":"F32","shape":[2,8],"data_offsets":[152,216]},
-            "h.0.mlp.c_fc.bias":{"dtype":"F32","shape":[8],"data_offsets":[216,248]},
-            "h.0.mlp.c_proj.weight":{"dtype":"F32","shape":[8,2],"data_offsets":[248,312]},
-            "h.0.mlp.c_proj.bias":{"dtype":"F32","shape":[2],"data_offsets":[312,320]},
-            "ln_f.weight":{"dtype":"F32","shape":[2],"data_offsets":[320,328]},
-            "ln_f.bias":{"dtype":"F32","shape":[2],"data_offsets":[328,336]}
+            "wpe.weight":{"dtype":"F32","shape":[4,2],"data_offsets":[16,48]},
+            "h.0.ln_1.weight":{"dtype":"F32","shape":[2],"data_offsets":[48,56]},
+            "h.0.ln_1.bias":{"dtype":"F32","shape":[2],"data_offsets":[56,64]},
+            "h.0.attn.c_attn.weight":{"dtype":"F32","shape":[2,6],"data_offsets":[64,112]},
+            "h.0.attn.c_attn.bias":{"dtype":"F32","shape":[6],"data_offsets":[112,136]},
+            "h.0.attn.c_proj.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[136,152]},
+            "h.0.attn.c_proj.bias":{"dtype":"F32","shape":[2],"data_offsets":[152,160]},
+            "h.0.ln_2.weight":{"dtype":"F32","shape":[2],"data_offsets":[160,168]},
+            "h.0.ln_2.bias":{"dtype":"F32","shape":[2],"data_offsets":[168,176]},
+            "h.0.mlp.c_fc.weight":{"dtype":"F32","shape":[2,8],"data_offsets":[176,240]},
+            "h.0.mlp.c_fc.bias":{"dtype":"F32","shape":[8],"data_offsets":[240,272]},
+            "h.0.mlp.c_proj.weight":{"dtype":"F32","shape":[8,2],"data_offsets":[272,336]},
+            "h.0.mlp.c_proj.bias":{"dtype":"F32","shape":[2],"data_offsets":[336,344]},
+            "ln_f.weight":{"dtype":"F32","shape":[2],"data_offsets":[344,352]},
+            "ln_f.bias":{"dtype":"F32","shape":[2],"data_offsets":[352,360]}
         }"#;
         let mut padded_header = header.to_vec();
         while !padded_header.len().is_multiple_of(8) {
@@ -698,7 +857,7 @@ mod tests {
         let mut data = Vec::new();
         let sections: &[&[f32]] = &[
             &[1.0, 1.0, 1.0, -1.0],
-            &[0.0, 0.0],
+            &[0.0; 8],
             &[1.0, 1.0],
             &[0.0, 0.0],
             &[0.0; 12],
@@ -873,6 +1032,33 @@ mod tests {
         assert_eq!(logits.len(), 2);
         assert_eq!(logits[0], 0.0);
         assert_eq!(logits[1], 2.0);
+    }
+
+    #[test]
+    fn test_generate_fixed_seed() {
+        let _guard = test_lock();
+        create_test_model_logits("test/generate_model.safetensors");
+        let tensors = load_tensors("test/generate_model.safetensors");
+        let mut rng = StdRng::seed_from_u64(42);
+
+        let model_config = GPT2Config {
+            num_layers: 1,
+            num_heads: 2,
+            num_embeddings: 2,
+        };
+        
+        let generated = generate_with_rng(
+            &tensors,
+            model_config,
+            &[0],
+            3,
+            1.0,
+            1.0,
+            &mut rng,
+        );
+
+        assert_eq!(generated.len(), 3);
+        assert_eq!(generated, vec![1, 1, 1]);
     }
 
 }
