@@ -19,6 +19,23 @@ struct GPT2Config {
     num_layers: usize,
 }
 
+// Basic KV-cache to avoid recomputing keys and values for previous tokens (since they stay the same)
+// This is essential for efficient inference
+// Layout: [layer][head][position][head_dimension].
+struct KVCache {
+    keys: Vec<Vec<Vec<Vec<f32>>>>,
+    values: Vec<Vec<Vec<Vec<f32>>>>,
+}
+
+impl KVCache {
+    fn new(num_layers: usize, num_heads: usize) -> Self {
+        Self {
+            keys: vec![vec![Vec::new(); num_heads]; num_layers],
+            values: vec![vec![Vec::new(); num_heads]; num_layers],
+        }
+    }
+}
+
 /*
     Helpers
  */
@@ -184,9 +201,27 @@ fn multi_head_attention(
     num_heads: usize,
     num_embeddings: usize,
     model_tensors: &HashMap<String, Tensor>,
-    input: &Vec<Vec<f32>>,
+    input: &[Vec<f32>],
 ) -> Vec<Vec<f32>> {
+    let mut cache = KVCache::new(layer_num + 1, num_heads);
+    multi_head_attention_cached(
+        layer_num,
+        num_heads,
+        num_embeddings,
+        model_tensors,
+        input,
+        &mut cache,
+    )
+}
 
+fn multi_head_attention_cached(
+    layer_num: usize,
+    num_heads: usize,
+    num_embeddings: usize,
+    model_tensors: &HashMap<String, Tensor>,
+    input: &[Vec<f32>],
+    cache: &mut KVCache,
+) -> Vec<Vec<f32>> {
     // Weights and biases
     let attn_weight = model_tensors.get(&format!("h.{layer_num}.attn.c_attn.weight")).unwrap();
     let attn_bias = model_tensors.get(&format!("h.{layer_num}.attn.c_attn.bias")).unwrap();
@@ -204,15 +239,10 @@ fn multi_head_attention(
 
     let head_dim = num_embeddings / num_heads;
 
-    // Q, K, V vectors for each position in the input
-    let mut queries: Vec<Vec<f32>> = Vec::new();
-    let mut keys: Vec<Vec<f32>> = Vec::new();
-    let mut values: Vec<Vec<f32>> = Vec::new();
+    let mut output_rows = Vec::with_capacity(input.len());
 
     for input_vector in input {
         assert_eq!(input_vector.len(), input_dim);
-
-        // Compute Q, K, V for each head
         let mut qkv = vec![0.0f32; qkv_dim];
         for output_idx in 0..qkv_dim {
             for input_idx in 0..input_dim {
@@ -223,40 +253,40 @@ fn multi_head_attention(
             qkv[output_idx] += attn_bias.values[output_idx];
         }
 
+        // Q, K, V vectors for each position in the input
         let per_section = qkv_dim / 3;
         let q = qkv[0..per_section].to_vec();
         let k = qkv[per_section..2 * per_section].to_vec();
         let v = qkv[2 * per_section..qkv_dim].to_vec();
-        queries.push(q);
-        keys.push(k);
-        values.push(v);
-    }
 
-    let scale = (head_dim as f32).sqrt();
-    let mut output_rows = Vec::new();
-
-    // Attention formula: attention = softmax(Q * K^T / sqrt(d_k)) * V
-    // Compute the attention weights for each position
-    
-    for (position, query) in queries.iter().enumerate() {
         let mut concatenated = Vec::with_capacity(num_embeddings);
 
-        // For each head, compute attention weights
+        // Attention formula: attention = softmax(Q * K^T / sqrt(d_k)) * V
+        // Compute the attention weights for each position
         for head in 0..num_heads {
             let head_start = head * head_dim;
+
+            // Append this row's key and value before scoring this row's query.
+            cache.keys[layer_num][head].push(k[head_start..head_start + head_dim].to_vec());
+            cache.values[layer_num][head].push(v[head_start..head_start + head_dim].to_vec());
+
             let mut scores = Vec::new();
+            cache.keys[layer_num][head].iter().for_each(|key| {
+                let score = dot_product(
+                    &q[head_start..head_start + head_dim],
+                    key,
+                );
+                scores.push(score / (head_dim as f32).sqrt());
+            });
 
-            for key in keys.iter().take(position + 1) {
-                let score = dot_product(&query[head_start..head_start + head_dim], &key[head_start..head_start + head_dim]);
-                scores.push(score / scale);
-            }
-
+            // Apply softmax to get the attention weights
             let weights = softmax(scores);
 
+            // Use cached values to compute the weighted sum for this head
             for dim in 0..head_dim {
                 let mut sum = 0.0f32;
-                for earlier in 0..=position {
-                    sum += weights[earlier] * values[earlier][head_start + dim];
+                for (position, value) in cache.values[layer_num][head].iter().enumerate() {
+                    sum += weights[position] * value[dim];
                 }
                 concatenated.push(sum);
             }
@@ -330,6 +360,18 @@ fn block(
     num_heads: usize,
     num_embeddings: usize
 ) -> Vec<Vec<f32>> {
+    let mut cache = KVCache::new(layer_num + 1, num_heads);
+    block_cached(tensors, input, layer_num, num_heads, num_embeddings, &mut cache)
+}
+
+fn block_cached(
+    tensors: &HashMap<String, Tensor>,
+    input: &[Vec<f32>],
+    layer_num: usize,
+    num_heads: usize,
+    num_embeddings: usize,
+    cache: &mut KVCache,
+) -> Vec<Vec<f32>> {
     /*
         * GPT-2 block diagram
         * row ─┬─► ln_1 ─► attention ─► + ─┬─► ln_2 ─► MLP ─► + ─► output
@@ -347,7 +389,14 @@ fn block(
         .collect();
 
     // Compute attention output on normalized input
-    let attention = multi_head_attention(layer_num, num_heads, num_embeddings, tensors, &normalized_input);
+    let attention = multi_head_attention_cached(
+        layer_num,
+        num_heads,
+        num_embeddings,
+        tensors,
+        &normalized_input,
+        cache,
+    );
 
     let mut attention_output = Vec::new();
     for (i, row) in input.iter().enumerate() {
@@ -381,6 +430,18 @@ fn block(
 }
 
 fn logits(tensors: &HashMap<String, Tensor>, num_layers: usize, num_heads: usize, num_embeddings: usize, ids: &[usize]) -> Vec<f32> {
+    let mut cache = KVCache::new(num_layers, num_heads);
+    logits_with_cache(tensors, num_layers, num_heads, num_embeddings, ids, &mut cache)
+}
+
+fn logits_with_cache(
+    tensors: &HashMap<String, Tensor>,
+    num_layers: usize,
+    num_heads: usize,
+    num_embeddings: usize,
+    ids: &[usize],
+    cache: &mut KVCache,
+) -> Vec<f32> {
     let final_ln_weight = tensors.get("ln_f.weight").unwrap();
     let final_ln_bias = tensors.get("ln_f.bias").unwrap();
 
@@ -389,7 +450,14 @@ fn logits(tensors: &HashMap<String, Tensor>, num_layers: usize, num_heads: usize
 
     let mut rows = embed(ids, tensors);
     for layer in 0..num_layers {
-        rows = block(tensors, &rows, layer, num_heads, num_embeddings);
+        rows = block_cached(
+            tensors,
+            &rows,
+            layer,
+            num_heads,
+            num_embeddings,
+            cache,
+        );
     }
 
     /*
@@ -454,6 +522,8 @@ fn generate_with_rng(
 ) -> Vec<usize> {
     let mut ids = initial_ids.to_vec();
     let mut new_ids = Vec::with_capacity(count);
+    let mut cache = KVCache::new(model_config.num_layers, model_config.num_heads);
+    let mut last_generated: Option<usize> = None;
 
      /*
         * Generate new tokens using top-p sampling.
@@ -478,7 +548,26 @@ fn generate_with_rng(
     */
 
     for _ in 0..count {
-        let logits = logits(tensors, model_config.num_layers, model_config.num_heads, model_config.num_embeddings, &ids);
+        // Only extend the cache with new tokens
+        let logits = if let Some(last) = last_generated {
+            logits_with_cache(
+                tensors,
+                model_config.num_layers,
+                model_config.num_heads,
+                model_config.num_embeddings,
+                &[last],
+                &mut cache,
+            )
+        } else {
+            logits_with_cache(
+                tensors,
+                model_config.num_layers,
+                model_config.num_heads,
+                model_config.num_embeddings,
+                &ids,
+                &mut cache,
+            )
+        };
         let scores: Vec<f32> = softmax(logits.iter().map(|&x| x / temperature).collect());
         let mut order: Vec<usize> = (0..scores.len()).collect();
         order.sort_by(|&a, &b| {
@@ -510,6 +599,7 @@ fn generate_with_rng(
 
         ids.push(best); // Need to keep track of the full sequence for the next logits calculation
         new_ids.push(best);
+        last_generated = Some(best);
     }
 
     new_ids
@@ -973,6 +1063,37 @@ mod tests {
 
         assert!(attention[1][0] == 0.5);
         assert!((attention[1][1] - 0.731_058_6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_kv_cache_matches_full_attention() {
+        let _guard = test_lock();
+        create_test_model_combined("test/test_model.safetensors");
+        let tensors = load_tensors("test/test_model.safetensors");
+        let input = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+
+        let full = multi_head_attention(0, 2, 2, &tensors, &input);
+        let mut cache = KVCache::new(1, 2);
+        let mut incremental = Vec::new();
+        for row in &input {
+            incremental.extend(multi_head_attention_cached(
+                0,
+                2,
+                2,
+                &tensors,
+                std::slice::from_ref(row),
+                &mut cache,
+            ));
+        }
+
+        assert_eq!(incremental.len(), full.len());
+        for (incremental_row, full_row) in incremental.iter().zip(full.iter()) {
+            for (&incremental_value, &full_value) in incremental_row.iter().zip(full_row.iter()) {
+                assert!((incremental_value - full_value).abs() < 1e-6);
+            }
+        }
+        assert_eq!(cache.keys[0][0].len(), input.len());
+        assert_eq!(cache.values[0][0].len(), input.len());
     }
 
     #[test]
