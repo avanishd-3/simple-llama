@@ -77,7 +77,7 @@ fn load_tensors(path: &str) -> HashMap<String, Tensor> {
     tensors
 }
 
-fn parse_config(path: &str) -> (usize, usize) {
+fn parse_config(path: &str) -> (usize, usize, usize) {
     let config_json = fs::read_to_string(path).unwrap_or_else(|err| {
         eprintln!("failed to read {path}: {err}");
         process::exit(1);
@@ -97,7 +97,12 @@ fn parse_config(path: &str) -> (usize, usize) {
         process::exit(1);
     }) as usize;
 
-    (num_heads, num_embeddings)
+    let num_layers = config["n_layer"].as_u64().unwrap_or_else(|| {
+        eprintln!("failed to get n_layer from {path}");
+        process::exit(1);
+    }) as usize;
+
+    (num_heads, num_embeddings, num_layers)
 }
 
 fn parse_layer_num(layer_num_str: &str) -> usize {
@@ -122,7 +127,7 @@ fn parse_input(path: &str) -> Vec<Vec<f32>> {
 }
 
 // Turn each token into an embedding
-fn embed(id_path: &str, tensors: HashMap<String, Tensor>) -> Vec<Vec<f32>> {
+fn embed(id_path: &str, tensors: &HashMap<String, Tensor>) -> Vec<Vec<f32>> {
     // Load ids from ids.json
     let ids_json = fs::read_to_string(id_path).unwrap_or_else(|err| {
         eprintln!("failed to read {id_path}: {err}");
@@ -224,11 +229,7 @@ fn multi_head_attention(
             let mut scores = Vec::new();
 
             for key in keys.iter().take(position + 1) {
-                let mut score = 0.0f32;
-                for dim in 0..head_dim {
-                    score += query[head_start + dim]
-                        * key[head_start + dim];
-                }
+                let score = dot_product(&query[head_start..head_start + head_dim], &key[head_start..head_start + head_dim]);
                 scores.push(score / scale);
             }
 
@@ -304,6 +305,56 @@ fn mlp(
         .collect()
 }
 
+fn block(
+    tensors: &HashMap<String, Tensor>,
+    input: &[Vec<f32>],
+    layer_num: usize,
+    num_heads: usize,
+    num_embeddings: usize
+) -> Vec<Vec<f32>> {
+    // Layer norm a copy of each row
+    let layer_norm_1_weight = tensors.get(&format!("h.{layer_num}.ln_1.weight")).unwrap();
+    let layer_norm_1_bias = tensors.get(&format!("h.{layer_num}.ln_1.bias")).unwrap();
+
+    // Clone needed
+    let normalized_input: Vec<Vec<f32>> = input.iter()
+        .map(|row| layer_norm(row.clone(), &layer_norm_1_weight.values, &layer_norm_1_bias.values))
+        .collect();
+
+    // Compute attention output on normalized input
+    let attention = multi_head_attention(layer_num, num_heads, num_embeddings, tensors, &normalized_input);
+
+    let mut attention_output = Vec::new();
+    for (i, row) in input.iter().enumerate() {
+        let mut new_row = Vec::new();
+        for j in 0..row.len() {
+            new_row.push(row[j] + attention[i][j]);
+        }
+        attention_output.push(new_row);
+    }
+
+    // Compute MLP output on the attention output
+    let layer_norm_2_weight = tensors.get(&format!("h.{layer_num}.ln_2.weight")).unwrap();
+    let layer_norm_2_bias = tensors.get(&format!("h.{layer_num}.ln_2.bias")).unwrap();
+
+    // Clone needed
+    let normalized_input_2: Vec<Vec<f32>> = attention_output.iter()
+        .map(|row| layer_norm(row.clone(), &layer_norm_2_weight.values, &layer_norm_2_bias.values))
+        .collect();
+
+    let mlp_projected_output =
+        mlp(layer_num, num_embeddings, tensors, &normalized_input_2);
+
+    // Returns
+    mlp_projected_output.iter().enumerate().map(|(i, row)| {
+        let mut new_row = Vec::new();
+        for j in 0..row.len() {
+            new_row.push(attention_output[i][j] + row[j]);
+        }
+        new_row
+    }).collect::<Vec<Vec<f32>>>()
+}
+
 fn project_to_embedding_space(
     outer_index: usize,
     inner_index: usize,
@@ -335,6 +386,11 @@ fn softmax(x: Vec<f32>) -> Vec<f32> {
     let exp: Vec<f32> = x.iter().map(|&v| (v - max).exp()).collect(); // Subtract max for numerical stability
     let sum: f32 = exp.iter().sum();
     exp.iter().map(|&v| v / sum).collect()
+}
+
+fn dot_product(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
 // GPT-2 layer norm formula: layer_norm(x) = (x - mean) / sqrt(variance + 0.00001) * weight + bias
@@ -406,7 +462,7 @@ fn main() {
             }
             let tensors = load_tensors(&args[2]);
             let id_path = &args[3];
-            let embeddings = embed(id_path, tensors);
+            let embeddings = embed(id_path, &tensors);
             println!("{}", serde_json::to_string(&embeddings).unwrap());
         }
         "attn" => {
@@ -420,7 +476,7 @@ fn main() {
             let tensors = load_tensors(&args[2]);
 
             // Parse all relevant stuff from files
-            let (num_heads, num_embeddings) = parse_config(&args[3]);
+            let (num_heads, num_embeddings, _) = parse_config(&args[3]);
             let layer_num = parse_layer_num(&args[4]);
             let input = parse_input(&args[5]);
 
@@ -443,52 +499,66 @@ fn main() {
             let tensors = load_tensors(&args[2]);
 
             // Parse all relevant stuff from files
-            let (num_heads, num_embeddings) = parse_config(&args[3]);
+            let (num_heads, num_embeddings, _) = parse_config(&args[3]);
             let layer_num = parse_layer_num(&args[4]);
             let input = parse_input(&args[5]);
 
-            // Layer norm a copy of each row
-            let layer_norm_1_weight = tensors.get(&format!("h.{layer_num}.ln_1.weight")).unwrap();
-            let layer_norm_1_bias = tensors.get(&format!("h.{layer_num}.ln_1.bias")).unwrap();
-
-            // Clone needed
-            let normalized_input: Vec<Vec<f32>> = input.iter()
-                .map(|row| layer_norm(row.clone(), &layer_norm_1_weight.values, &layer_norm_1_bias.values))
-                .collect();
-
-            // Compute attention output on normalized input
-            let attention = multi_head_attention(layer_num, num_heads, num_embeddings, &tensors, &normalized_input);
-
-            let mut attention_output = Vec::new();
-            for (i, row) in input.iter().enumerate() {
-                let mut new_row = Vec::new();
-                for j in 0..row.len() {
-                    new_row.push(row[j] + attention[i][j]);
-                }
-                attention_output.push(new_row);
+            // Returns the output of the block
+            let output = block(&tensors, &input, layer_num, num_heads, num_embeddings);
+            println!("{}", serde_json::to_string(&output).unwrap());
+        },
+        "logits" => {
+            if args.len() < 5 {
+                eprintln!("Usage: {} logits <model.safetensors> <config.json> <ids.json>", args[0]);
+                process::exit(1);
             }
 
-            // Compute MLP output on the attention output
-            let layer_norm_2_weight = tensors.get(&format!("h.{layer_num}.ln_2.weight")).unwrap();
-            let layer_norm_2_bias = tensors.get(&format!("h.{layer_num}.ln_2.bias")).unwrap();
+            let tensors = load_tensors(&args[2]);
 
-            // Clone needed
-            let normalized_input_2: Vec<Vec<f32>> = attention_output.iter()
-                .map(|row| layer_norm(row.clone(), &layer_norm_2_weight.values, &layer_norm_2_bias.values))
-                .collect();
+            // Parse all relevant stuff from files
+            let (num_heads, num_embeddings, num_layers) = parse_config(&args[3]);
 
-            let mlp_projected_output =
-                mlp(layer_num, num_embeddings, &tensors, &normalized_input_2);
+            let final_ln_weight = tensors.get("ln_f.weight").unwrap();
+            let final_ln_bias = tensors.get("ln_f.bias").unwrap();
 
-            let output = mlp_projected_output.iter().enumerate().map(|(i, row)| {
-                let mut new_row = Vec::new();
-                for j in 0..row.len() {
-                    new_row.push(attention_output[i][j] + row[j]);
-                }
-                new_row
-            }).collect::<Vec<Vec<f32>>>();
+            assert_eq!(final_ln_weight.values.len(), num_embeddings);
+            assert_eq!(final_ln_bias.values.len(), num_embeddings);
 
-            println!("{}", serde_json::to_string(&output).unwrap());
+            let mut rows = embed(&args[4], &tensors);
+            for layer in 0..num_layers {
+                rows = block(&tensors, &rows, layer, num_heads, num_embeddings);
+            }
+
+            /*
+             * Compute the logits for the given input.
+             * Pseudocode:
+             *    rows = embedding of ids.json
+             *    for each leyaer from 0 to n_layer - 1:
+             *         rows = block(rows)
+             * 
+             *    last = layer_norm(last_row, ln_f.weight, ln_f.bias)
+             *    
+             *    for each token t:
+             *      logit[t] = dot(last, wte.weight[t])
+             */
+
+            // Final layer norm on the last row
+            let last_row = rows.last().unwrap();
+            let last = layer_norm(last_row.clone(), &final_ln_weight.values, &final_ln_bias.values);
+
+            // Logit calc
+            let wte = tensors.get("wte.weight").unwrap();
+            let mut logits = vec![0.0f32; wte.shape[0] as usize];
+
+            for t in 0..wte.shape[0] as usize {
+                let logit = dot_product(
+                    &last,
+                    &wte.values[t * num_embeddings..(t + 1) * num_embeddings],
+                );
+                logits[t] = logit;
+            }
+
+            println!("{}", serde_json::to_string(&logits).unwrap());
         }
         _ => {
             eprintln!("Unknown command {}", args[1]);
@@ -590,6 +660,64 @@ mod tests {
             0.0, 0.0,
         ] {
             data.extend_from_slice(&value.to_le_bytes());
+        }
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&(padded_header.len() as u64).to_le_bytes());
+        file.extend_from_slice(&padded_header);
+        file.extend_from_slice(&data);
+
+        fs::create_dir_all("test").unwrap();
+        fs::write(path, file).unwrap();
+    }
+
+    fn create_test_model_logits(path: &str) {
+        let header = br#"{
+            "wte.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]},
+            "wpe.weight":{"dtype":"F32","shape":[1,2],"data_offsets":[16,24]},
+            "h.0.ln_1.weight":{"dtype":"F32","shape":[2],"data_offsets":[24,32]},
+            "h.0.ln_1.bias":{"dtype":"F32","shape":[2],"data_offsets":[32,40]},
+            "h.0.attn.c_attn.weight":{"dtype":"F32","shape":[2,6],"data_offsets":[40,88]},
+            "h.0.attn.c_attn.bias":{"dtype":"F32","shape":[6],"data_offsets":[88,112]},
+            "h.0.attn.c_proj.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[112,128]},
+            "h.0.attn.c_proj.bias":{"dtype":"F32","shape":[2],"data_offsets":[128,136]},
+            "h.0.ln_2.weight":{"dtype":"F32","shape":[2],"data_offsets":[136,144]},
+            "h.0.ln_2.bias":{"dtype":"F32","shape":[2],"data_offsets":[144,152]},
+            "h.0.mlp.c_fc.weight":{"dtype":"F32","shape":[2,8],"data_offsets":[152,216]},
+            "h.0.mlp.c_fc.bias":{"dtype":"F32","shape":[8],"data_offsets":[216,248]},
+            "h.0.mlp.c_proj.weight":{"dtype":"F32","shape":[8,2],"data_offsets":[248,312]},
+            "h.0.mlp.c_proj.bias":{"dtype":"F32","shape":[2],"data_offsets":[312,320]},
+            "ln_f.weight":{"dtype":"F32","shape":[2],"data_offsets":[320,328]},
+            "ln_f.bias":{"dtype":"F32","shape":[2],"data_offsets":[328,336]}
+        }"#;
+        let mut padded_header = header.to_vec();
+        while !padded_header.len().is_multiple_of(8) {
+            padded_header.push(b' ');
+        }
+
+        let mut data = Vec::new();
+        let sections: &[&[f32]] = &[
+            &[1.0, 1.0, 1.0, -1.0],
+            &[0.0, 0.0],
+            &[1.0, 1.0],
+            &[0.0, 0.0],
+            &[0.0; 12],
+            &[0.0; 6],
+            &[0.0; 4],
+            &[0.0; 2],
+            &[1.0, 1.0],
+            &[0.0, 0.0],
+            &[0.0; 16],
+            &[0.0; 8],
+            &[0.0; 16],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[1.0, -1.0],
+        ];
+        for section in sections {
+            for value in *section {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
         }
 
         let mut file = Vec::new();
@@ -717,6 +845,34 @@ mod tests {
         assert_eq!(block[0].len(), 2);
         assert!((block[0][0] - -0.158_788_19).abs() < 1e-4);
         assert!((block[0][1] - 3.841_169_6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_logits() {
+        let _guard = test_lock();
+        create_test_model_logits("test/logits_model.safetensors");
+        fs::write("test/logits_ids.json", br#"[0]"#).unwrap();
+        fs::write("test/logits_config.json", br#"{"n_embd": 2, "n_head": 2, "n_layer": 1, "n_positions": 1, "vocab_size": 2}"#).unwrap();
+
+        let output = process::Command::new("cargo")
+            .args([
+                "run",
+                "--quiet",
+                "--",
+                "logits",
+                "test/logits_model.safetensors",
+                "test/logits_config.json",
+                "test/logits_ids.json",
+            ])
+            .output()
+            .expect("Failed to execute command");
+        assert!(output.status.success());
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let logits: Vec<f32> = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(logits.len(), 2);
+        assert_eq!(logits[0], 0.0);
+        assert_eq!(logits[1], 2.0);
     }
 
 }
