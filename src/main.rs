@@ -1,8 +1,10 @@
+use rand::RngExt;
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::process;
-use rand::RngExt;
+use std::thread;
 
 // One table of numbers from a safetensors file.
 struct Tensor {
@@ -12,33 +14,80 @@ struct Tensor {
 }
 
 // Model configuration parameters
-// GPT-2 config also has "n_positions" and "vocab_size" but we don't need them for inference.
+// GPT-2 config also has "vocab_size" but we don't need it for inference.
+// Since these are all usize, cloning is fine
+#[derive(Copy, Clone)]
 struct GPT2Config {
     num_heads: usize,
     num_embeddings: usize,
     num_layers: usize,
+    num_positions: usize,
 }
 
 // Basic KV-cache to avoid recomputing keys and values for previous tokens (since they stay the same)
 // This is essential for efficient inference
 // Layout: [layer][head][position][head_dimension].
 struct KVCache {
-    keys: Vec<Vec<Vec<Vec<f32>>>>,
-    values: Vec<Vec<Vec<Vec<f32>>>>,
+    keys: Vec<Vec<Vec<f32>>>,
+    values: Vec<Vec<Vec<f32>>>,
+    lengths: Vec<Vec<usize>>,
+    head_dim: usize,
 }
 
 impl KVCache {
-    fn new(num_layers: usize, num_heads: usize) -> Self {
+    fn new(
+        num_layers: usize,
+        num_heads: usize,
+        num_embeddings: usize,
+        num_positions: usize,
+    ) -> Self {
+        let head_dim = num_embeddings / num_heads;
         Self {
-            keys: vec![vec![Vec::new(); num_heads]; num_layers],
-            values: vec![vec![Vec::new(); num_heads]; num_layers],
+            keys: (0..num_layers)
+                .map(|_| {
+                    (0..num_heads)
+                        .map(|_| Vec::with_capacity(num_positions * head_dim))
+                        .collect()
+                })
+                .collect(),
+            values: (0..num_layers)
+                .map(|_| {
+                    (0..num_heads)
+                        .map(|_| Vec::with_capacity(num_positions * head_dim))
+                        .collect()
+                })
+                .collect(),
+            lengths: vec![vec![0; num_heads]; num_layers],
+            head_dim,
         }
+    }
+
+    fn push(&mut self, layer: usize, head: usize, key: &[f32], value: &[f32]) {
+        assert_eq!(key.len(), self.head_dim);
+        assert_eq!(value.len(), self.head_dim);
+        self.keys[layer][head].extend_from_slice(key);
+        self.values[layer][head].extend_from_slice(value);
+        self.lengths[layer][head] += 1;
+    }
+
+    fn key(&self, layer: usize, head: usize, position: usize) -> &[f32] {
+        let start = position * self.head_dim;
+        &self.keys[layer][head][start..start + self.head_dim]
+    }
+
+    fn value(&self, layer: usize, head: usize, position: usize) -> &[f32] {
+        let start = position * self.head_dim;
+        &self.values[layer][head][start..start + self.head_dim]
+    }
+
+    fn len(&self, layer: usize, head: usize) -> usize {
+        self.lengths[layer][head]
     }
 }
 
 /*
-    Helpers
- */
+   Helpers
+*/
 
 // Reads every tensor in a safetensors file, with all of its numbers.
 fn load_tensors(path: &str) -> HashMap<String, Tensor> {
@@ -74,7 +123,7 @@ fn load_tensors(path: &str) -> HashMap<String, Tensor> {
         let offsets = info["data_offsets"].as_array().unwrap();
         let start = offsets[0].as_u64().unwrap() as usize;
         let end = offsets[1].as_u64().unwrap() as usize;
-        
+
         let values: Vec<f32> = data[start..end]
             .as_chunks::<4>()
             .0
@@ -128,10 +177,21 @@ fn parse_config(path: &str) -> GPT2Config {
         process::exit(1);
     }) as usize;
 
+    // n_ctx is the legacy GPT-2 parameter
+    // n_positions is the newer parameter used in HuggingFace Transformers
+    let num_positions = config["n_ctx"]
+        .as_u64()
+        .or_else(|| config["n_positions"].as_u64())
+        .unwrap_or_else(|| {
+            eprintln!("failed to get n_ctx or n_positions from {path}");
+            process::exit(1);
+        }) as usize;
+
     GPT2Config {
         num_heads,
         num_embeddings,
         num_layers,
+        num_positions,
     }
 }
 
@@ -207,8 +267,8 @@ fn embed_from_position(
 }
 
 /*
-    Multi-head attention and MLP implementation.
- */
+   Multi-head attention and MLP implementation.
+*/
 
 // Can set n_heads = 1 in config to get single-head attention but all LLMs use multi-head attention.
 fn multi_head_attention(
@@ -218,7 +278,7 @@ fn multi_head_attention(
     model_tensors: &HashMap<String, Tensor>,
     input: &[Vec<f32>],
 ) -> Vec<Vec<f32>> {
-    let mut cache = KVCache::new(layer_num + 1, num_heads);
+    let mut cache = KVCache::new(layer_num + 1, num_heads, num_embeddings, input.len());
     multi_head_attention_cached(
         layer_num,
         num_heads,
@@ -238,10 +298,18 @@ fn multi_head_attention_cached(
     cache: &mut KVCache,
 ) -> Vec<Vec<f32>> {
     // Weights and biases
-    let attn_weight = model_tensors.get(&format!("h.{layer_num}.attn.c_attn.weight")).unwrap();
-    let attn_bias = model_tensors.get(&format!("h.{layer_num}.attn.c_attn.bias")).unwrap();
-    let proj_weight = model_tensors.get(&format!("h.{layer_num}.attn.c_proj.weight")).unwrap();
-    let proj_bias = model_tensors.get(&format!("h.{layer_num}.attn.c_proj.bias")).unwrap();
+    let attn_weight = model_tensors
+        .get(&format!("h.{layer_num}.attn.c_attn.weight"))
+        .unwrap();
+    let attn_bias = model_tensors
+        .get(&format!("h.{layer_num}.attn.c_attn.bias"))
+        .unwrap();
+    let proj_weight = model_tensors
+        .get(&format!("h.{layer_num}.attn.c_proj.weight"))
+        .unwrap();
+    let proj_bias = model_tensors
+        .get(&format!("h.{layer_num}.attn.c_proj.bias"))
+        .unwrap();
 
     // Validate shapes
     let input_dim = attn_weight.shape[0] as usize;
@@ -259,13 +327,15 @@ fn multi_head_attention_cached(
     for input_vector in input {
         assert_eq!(input_vector.len(), input_dim);
         let mut qkv = vec![0.0f32; qkv_dim];
-        for output_idx in 0..qkv_dim {
-            for input_idx in 0..input_dim {
-                qkv[output_idx] +=
-                    input_vector[input_idx]
-                        * attn_weight.values[input_idx * qkv_dim + output_idx];
+        for input_idx in 0..input_dim {
+            let weight_row = &attn_weight.values[input_idx * qkv_dim..(input_idx + 1) * qkv_dim];
+            let input_value = input_vector[input_idx];
+            for output_idx in 0..qkv_dim {
+                qkv[output_idx] += input_value * weight_row[output_idx];
             }
-            qkv[output_idx] += attn_bias.values[output_idx];
+        }
+        for (output_idx, value) in qkv.iter_mut().enumerate() {
+            *value += attn_bias.values[output_idx];
         }
 
         // Q, K, V vectors for each position in the input
@@ -282,34 +352,39 @@ fn multi_head_attention_cached(
             let head_start = head * head_dim;
 
             // Append this row's key and value before scoring this row's query.
-            cache.keys[layer_num][head].push(k[head_start..head_start + head_dim].to_vec());
-            cache.values[layer_num][head].push(v[head_start..head_start + head_dim].to_vec());
+            cache.push(
+                layer_num,
+                head,
+                &k[head_start..head_start + head_dim],
+                &v[head_start..head_start + head_dim],
+            );
 
-            let mut scores = Vec::with_capacity(cache.keys[layer_num][head].len());
-            cache.keys[layer_num][head].iter().for_each(|key| {
-                let score = dot_product(
-                    &q[head_start..head_start + head_dim],
-                    key,
-                );
+            let mut scores = Vec::with_capacity(cache.len(layer_num, head));
+            for position in 0..cache.len(layer_num, head) {
+                let key = cache.key(layer_num, head, position);
+                let score = dot_product(&q[head_start..head_start + head_dim], key);
                 scores.push(score / (head_dim as f32).sqrt());
-            });
+            }
 
-            // Apply softmax to get the attention weights
             let weights = softmax(scores);
 
-            // Use cached values to compute the weighted sum for this head
             (0..head_dim).for_each(|dim| {
                 let mut sum = 0.0f32;
-                cache.values[layer_num][head].iter().enumerate().for_each(|(position, value)| {
-                    sum += weights[position] * value[dim];
-                });
+                for (position, &weight) in weights.iter().enumerate() {
+                    sum += weight * cache.value(layer_num, head, position)[dim];
+                }
                 concatenated.push(sum);
             });
         }
 
         // Line up heads and project back to embedding space
-        let projected = project_to_embedding_space(proj_weight.shape[1] as usize, 
-            num_embeddings, proj_weight, proj_bias, &concatenated);
+        let projected = project_to_embedding_space(
+            proj_weight.shape[1] as usize,
+            num_embeddings,
+            proj_weight,
+            proj_bias,
+            &concatenated,
+        );
 
         output_rows.push(projected);
     }
@@ -345,25 +420,26 @@ fn mlp(
     assert_eq!(proj_bias.values.len(), num_embeddings);
 
     input
-        .iter()
+        .par_iter()
         .map(|row| {
             assert_eq!(row.len(), num_embeddings);
 
             // MLP part
             let mut wide = vec![0.0f32; wide_dim];
-            for wide_idx in 0..wide_dim {
-                for input_idx in 0..num_embeddings {
-                    wide[wide_idx] += row[input_idx]
-                        * fc_weight.values[input_idx * wide_dim + wide_idx];
+            for input_idx in 0..num_embeddings {
+                let weight_row =
+                    &fc_weight.values[input_idx * wide_dim..(input_idx + 1) * wide_dim];
+                let input_value = row[input_idx];
+                for wide_idx in 0..wide_dim {
+                    wide[wide_idx] += input_value * weight_row[wide_idx];
                 }
-                wide[wide_idx] += fc_bias.values[wide_idx];
-                wide[wide_idx] = gelu(wide[wide_idx]);
+            }
+            for (wide_idx, value) in wide.iter_mut().enumerate() {
+                *value = gelu(*value + fc_bias.values[wide_idx]);
             }
 
             // Project back to embedding space
-            project_to_embedding_space(num_embeddings, 
-            wide_dim, proj_weight, proj_bias, &wide)
-            
+            project_to_embedding_space(num_embeddings, wide_dim, proj_weight, proj_bias, &wide)
         })
         .collect()
 }
@@ -373,10 +449,17 @@ fn block(
     input: &[Vec<f32>],
     layer_num: usize,
     num_heads: usize,
-    num_embeddings: usize
+    num_embeddings: usize,
 ) -> Vec<Vec<f32>> {
-    let mut cache = KVCache::new(layer_num + 1, num_heads);
-    block_cached(tensors, input, layer_num, num_heads, num_embeddings, &mut cache)
+    let mut cache = KVCache::new(layer_num + 1, num_heads, num_embeddings, input.len());
+    block_cached(
+        tensors,
+        input,
+        layer_num,
+        num_heads,
+        num_embeddings,
+        &mut cache,
+    )
 }
 
 fn block_cached(
@@ -399,8 +482,15 @@ fn block_cached(
     let layer_norm_1_bias = tensors.get(&format!("h.{layer_num}.ln_1.bias")).unwrap();
 
     // Clone needed
-    let normalized_input: Vec<Vec<f32>> = input.iter()
-        .map(|row| layer_norm(row.clone(), &layer_norm_1_weight.values, &layer_norm_1_bias.values))
+    let normalized_input: Vec<Vec<f32>> = input
+        .iter()
+        .map(|row| {
+            layer_norm(
+                row.clone(),
+                &layer_norm_1_weight.values,
+                &layer_norm_1_bias.values,
+            )
+        })
         .collect();
 
     // Compute attention output on normalized input
@@ -429,28 +519,51 @@ fn block_cached(
     let layer_norm_2_bias = tensors.get(&format!("h.{layer_num}.ln_2.bias")).unwrap();
 
     // Clone needed
-    let normalized_input_2: Vec<Vec<f32>> = attention_output.iter()
-        .map(|row| layer_norm(row.clone(), &layer_norm_2_weight.values, &layer_norm_2_bias.values))
+    let normalized_input_2: Vec<Vec<f32>> = attention_output
+        .iter()
+        .map(|row| {
+            layer_norm(
+                row.clone(),
+                &layer_norm_2_weight.values,
+                &layer_norm_2_bias.values,
+            )
+        })
         .collect();
 
-    let mlp_projected_output =
-        mlp(layer_num, num_embeddings, tensors, &normalized_input_2);
+    let mlp_projected_output = mlp(layer_num, num_embeddings, tensors, &normalized_input_2);
 
     // Returns
-    mlp_projected_output.iter().enumerate().map(|(i, row)| {
-        let row_len = row.len();
-        let mut new_row = Vec::with_capacity(row_len);
-        (0..row_len).for_each(|j| {
-            new_row.push(attention_output[i][j] + row[j]);
-        });
+    mlp_projected_output
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let row_len = row.len();
+            let mut new_row = Vec::with_capacity(row_len);
+            (0..row_len).for_each(|j| {
+                new_row.push(attention_output[i][j] + row[j]);
+            });
 
-        new_row
-    }).collect::<Vec<Vec<f32>>>()
+            new_row
+        })
+        .collect::<Vec<Vec<f32>>>()
 }
 
-fn logits(tensors: &HashMap<String, Tensor>, num_layers: usize, num_heads: usize, num_embeddings: usize, ids: &[usize]) -> Vec<f32> {
-    let mut cache = KVCache::new(num_layers, num_heads);
-    logits_with_cache(tensors, num_layers, num_heads, num_embeddings, ids, &mut cache)
+fn logits(
+    tensors: &HashMap<String, Tensor>,
+    num_layers: usize,
+    num_heads: usize,
+    num_embeddings: usize,
+    ids: &[usize],
+) -> Vec<f32> {
+    let mut cache = KVCache::new(num_layers, num_heads, num_embeddings, ids.len());
+    logits_with_cache(
+        tensors,
+        num_layers,
+        num_heads,
+        num_embeddings,
+        ids,
+        &mut cache,
+    )
 }
 
 fn logits_with_cache(
@@ -489,44 +602,40 @@ fn logits_with_cache_from_position(
 
     let mut rows = embed_from_position(ids, tensors, start_position);
     for layer in 0..num_layers {
-        rows = block_cached(
-            tensors,
-            &rows,
-            layer,
-            num_heads,
-            num_embeddings,
-            cache,
-        );
+        rows = block_cached(tensors, &rows, layer, num_heads, num_embeddings, cache);
     }
 
     /*
-        * Compute the logits for the given input.
-        * Pseudocode:
-        *    rows = embedding of ids.json
-        *    for each leyaer from 0 to n_layer - 1:
-        *         rows = block(rows)
-        * 
-        *    last = layer_norm(last_row, ln_f.weight, ln_f.bias)
-        *    
-        *    for each token t:
-        *      logit[t] = dot(last, wte.weight[t])
-        */
+     * Compute the logits for the given input.
+     * Pseudocode:
+     *    rows = embedding of ids.json
+     *    for each leyaer from 0 to n_layer - 1:
+     *         rows = block(rows)
+     *
+     *    last = layer_norm(last_row, ln_f.weight, ln_f.bias)
+     *
+     *    for each token t:
+     *      logit[t] = dot(last, wte.weight[t])
+     */
 
     // Final layer norm on the last row
     let last_row = rows.last().unwrap();
-    let last = layer_norm(last_row.clone(), &final_ln_weight.values, &final_ln_bias.values);
+    let last = layer_norm(
+        last_row.clone(),
+        &final_ln_weight.values,
+        &final_ln_bias.values,
+    );
 
     // Logit calc
     let wte = tensors.get("wte.weight").unwrap();
     let mut logits = vec![0.0f32; wte.shape[0] as usize];
 
-    for t in 0..wte.shape[0] as usize {
-        let logit = dot_product(
+    logits.par_iter_mut().enumerate().for_each(|(t, logit)| {
+        *logit = dot_product(
             &last,
             &wte.values[t * num_embeddings..(t + 1) * num_embeddings],
         );
-        logits[t] = logit;
-    }
+    });
 
     logits
 }
@@ -561,31 +670,36 @@ fn generate_with_rng(
 ) -> Vec<usize> {
     let mut ids = initial_ids.to_vec();
     let mut new_ids = Vec::with_capacity(count);
-    let mut cache = KVCache::new(model_config.num_layers, model_config.num_heads);
+    let mut cache = KVCache::new(
+        model_config.num_layers,
+        model_config.num_heads,
+        model_config.num_embeddings,
+        model_config.num_positions,
+    );
     let mut last_generated: Option<usize> = None;
 
-     /*
-        * Generate new tokens using top-p sampling.
-        * Use greedy decode when top_p = 0.0 (mainly for testing)
-        * GPT-2 technically did top-k sampling but top-p is more common now.
-        *
-        * Pseudocode: 
-        * repeat count times:
-        *     p = softmax(logits / temperature)
-        *     order = token ids sorted by p in descending order, the lower id on a tie
-        *     kept = shortest start of order whose p adds up to >= top_p
-        *     divide = each kept p by the sum of kept p's (normalization)
-        * 
-        *     r = rand(0, 1)  
-        *     total = 0
-        *     for each id in kept (in order):
-        *        total += p[id]
-        *        if total > r:
-        *           best = id
-        *           break
-        * 
-        *     append best to ids, and to the new ids
-    */
+    /*
+     * Generate new tokens using top-p sampling.
+     * Use greedy decode when top_p = 0.0 (mainly for testing)
+     * GPT-2 technically did top-k sampling but top-p is more common now.
+     *
+     * Pseudocode:
+     * repeat count times:
+     *     p = softmax(logits / temperature)
+     *     order = token ids sorted by p in descending order, the lower id on a tie
+     *     kept = shortest start of order whose p adds up to >= top_p
+     *     divide = each kept p by the sum of kept p's (normalization)
+     *
+     *     r = rand(0, 1)
+     *     total = 0
+     *     for each id in kept (in order):
+     *        total += p[id]
+     *        if total > r:
+     *           best = id
+     *           break
+     *
+     *     append best to ids, and to the new ids
+     */
 
     for _ in 0..count {
         // Only extend the cache with new tokens
@@ -610,11 +724,15 @@ fn generate_with_rng(
                 &mut cache,
             )
         };
-        let scores: Vec<f32> = softmax(logits.iter().map(|&x| x / temperature).collect());
+        let scores: Vec<f32> = if top_p == 0.0 {
+            Vec::new()
+        } else {
+            softmax(logits.iter().map(|&x| x / temperature).collect())
+        };
         let best = if top_p == 0.0 {
             // Greedy decode (i.e., pick the highest probability token)
-            (1..scores.len()).fold(0, |best, id| {
-                let comparison = scores[id].total_cmp(&scores[best]);
+            (1..logits.len()).fold(0, |best, id| {
+                let comparison = logits[id].total_cmp(&logits[best]);
                 if comparison.is_gt() || (comparison.is_eq() && id < best) {
                     id
                 } else {
@@ -663,16 +781,18 @@ fn project_to_embedding_space(
     proj_bias: &Tensor,
     input: &[f32],
 ) -> Vec<f32> {
-    
     let mut projected = vec![0.0f32; outer_index];
 
-    for output_idx in 0..outer_index {
-        for input_idx in 0..inner_index {
-            projected[output_idx] +=
-                input[input_idx]
-                    * proj_weight.values[input_idx * outer_index + output_idx];
+    for input_idx in 0..inner_index {
+        let weight_row =
+            &proj_weight.values[input_idx * outer_index..(input_idx + 1) * outer_index];
+        let input_value = input[input_idx];
+        for output_idx in 0..outer_index {
+            projected[output_idx] += input_value * weight_row[output_idx];
         }
-        projected[output_idx] += proj_bias.values[output_idx];
+    }
+    for (output_idx, projected_value) in projected.iter_mut().enumerate() {
+        *projected_value += proj_bias.values[output_idx];
     }
 
     projected
@@ -696,7 +816,6 @@ fn dot_product(a: &[f32], b: &[f32]) -> f32 {
 
 // GPT-2 layer norm formula: layer_norm(x) = (x - mean) / sqrt(variance + 0.00001) * weight + bias
 fn layer_norm(x: Vec<f32>, weight: &[f32], bias: &[f32]) -> Vec<f32> {
-
     let mean = x.iter().sum::<f32>() / x.len() as f32;
     let variance = x.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / x.len() as f32;
     let std = (variance + 1e-5).sqrt(); // I think GPT-2 uses 1e-5 to avoid division by 0
@@ -711,11 +830,46 @@ fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + ((2.0 / std::f32::consts::PI).sqrt() * (x + 0.044_715 * x.powi(3))).tanh())
 }
 
+fn mean(values: &[f64]) -> f64 {
+    values.iter().sum::<f64>() / values.len() as f64
+}
 
+fn confidence_interval_95(values: &[f64]) -> (f64, f64) {
+    if values.len() < 2 {
+        let value = values.first().copied().unwrap_or(0.0);
+        return (value, value);
+    }
+    let average = mean(values);
+    let variance = values
+        .iter()
+        .map(|value| (value - average).powi(2))
+        .sum::<f64>()
+        / (values.len() - 1) as f64;
+    let standard_error = (variance / values.len() as f64).sqrt();
+    let critical_value = 1.96;
+    (
+        average - critical_value * standard_error,
+        average + critical_value * standard_error,
+    )
+}
 
 fn main() {
     // You can use print statements as follows for debugging, they'll be visible when running tests.
     eprintln!("Logs from your program will appear here!");
+
+    // Set the number of threads for Rayon based on the RAYON_NUM_THREADS environment variable, or 
+    // default to the number of available logical cores.
+    let default_threads = thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    let thread_count = env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(default_threads);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(thread_count)
+        .build_global()
+        .ok();
 
     let args: Vec<String> = env::args().collect();
 
@@ -768,10 +922,13 @@ fn main() {
             // Multi-head attention:
 
             if args.len() < 6 {
-                eprintln!("Usage: {} attn <model.safetensors> <config.json> <layer_num> <input.json>", args[0]);
+                eprintln!(
+                    "Usage: {} attn <model.safetensors> <config.json> <layer_num> <input.json>",
+                    args[0]
+                );
                 process::exit(1);
             }
-            
+
             let tensors = load_tensors(&args[2]);
 
             // Parse all relevant stuff from files
@@ -780,15 +937,24 @@ fn main() {
             let input = parse_input(&args[5]);
 
             // Compute attention output
-            let output = multi_head_attention(layer_num, model_config.num_heads, model_config.num_embeddings, &tensors, &input);
+            let output = multi_head_attention(
+                layer_num,
+                model_config.num_heads,
+                model_config.num_embeddings,
+                &tensors,
+                &input,
+            );
             println!("{}", serde_json::to_string(&output).unwrap());
         }
         "block" => {
             if args.len() < 6 {
-                eprintln!("Usage: {} block <model.safetensors> <config.json> <layer_num> <input.json>", args[0]);
+                eprintln!(
+                    "Usage: {} block <model.safetensors> <config.json> <layer_num> <input.json>",
+                    args[0]
+                );
                 process::exit(1);
             }
-            
+
             let tensors = load_tensors(&args[2]);
 
             // Parse all relevant stuff from files
@@ -797,12 +963,21 @@ fn main() {
             let input = parse_input(&args[5]);
 
             // Returns the output of the block
-            let output = block(&tensors, &input, layer_num, model_config.num_heads, model_config.num_embeddings);
+            let output = block(
+                &tensors,
+                &input,
+                layer_num,
+                model_config.num_heads,
+                model_config.num_embeddings,
+            );
             println!("{}", serde_json::to_string(&output).unwrap());
-        },
+        }
         "logits" => {
             if args.len() < 5 {
-                eprintln!("Usage: {} logits <model.safetensors> <config.json> <ids.json>", args[0]);
+                eprintln!(
+                    "Usage: {} logits <model.safetensors> <config.json> <ids.json>",
+                    args[0]
+                );
                 process::exit(1);
             }
 
@@ -812,13 +987,22 @@ fn main() {
             let model_config = parse_config(&args[3]);
 
             let ids = parse_ids(&args[4]);
-            let logits = logits(&tensors, model_config.num_layers, model_config.num_heads, model_config.num_embeddings, &ids);
+            let logits = logits(
+                &tensors,
+                model_config.num_layers,
+                model_config.num_heads,
+                model_config.num_embeddings,
+                &ids,
+            );
 
             println!("{}", serde_json::to_string(&logits).unwrap());
         }
         "generate" => {
             if args.len() < 6 {
-                eprintln!("Usage: {} generate <model.safetensors> <config.json> <ids.json> <tokens.json>", args[0]);
+                eprintln!(
+                    "Usage: {} generate <model.safetensors> <config.json> <ids.json> <tokens.json>",
+                    args[0]
+                );
                 process::exit(1);
             }
 
@@ -831,10 +1015,11 @@ fn main() {
                 eprintln!("failed to read {}: {err}", args[5]);
                 process::exit(1);
             });
-            let tokens: serde_json::Value = serde_json::from_str(&token_json).unwrap_or_else(|err| {
-                eprintln!("failed to parse {}: {err}", args[5]);
-                process::exit(1);
-            });
+            let tokens: serde_json::Value =
+                serde_json::from_str(&token_json).unwrap_or_else(|err| {
+                    eprintln!("failed to parse {}: {err}", args[5]);
+                    process::exit(1);
+                });
 
             // Check if token contains temperature (it may not, so don't fail if it doesn't)
             let temperature = tokens["temperature"].as_f64().unwrap_or(1.0) as f32;
@@ -847,15 +1032,56 @@ fn main() {
             }) as usize;
 
             let ids = parse_ids(&args[4]);
-            let generated = generate(
-                &tensors,
-                model_config,
-                &ids,
-                count,
-                temperature,
-                top_p,
-            );
+            let generated = generate(&tensors, model_config, &ids, count, temperature, top_p);
             println!("{}", serde_json::to_string(&generated).unwrap());
+        }
+        "benchmark" => {
+            if args.len() < 5 {
+                eprintln!(
+                    "Usage: {} benchmark <model.safetensors> <config.json> <ids.json> <count> <iterations>",
+                    args[0]
+                );
+                process::exit(1);
+            }
+
+            // Compute a 95% confidence interval for tokens/sec
+            // This benchmark is intended to be run with GPT-2
+
+            let tensors = load_tensors(&args[2]);
+            let model_config = parse_config(&args[3]);
+            let ids = parse_ids(&args[4]);
+
+            // Simple way to make count and iterations optional
+            let count = if args.len() < 6 {
+                20
+            } else {
+                args[5].parse::<usize>().unwrap_or(20)
+            };
+
+            let iterations = if args.len() < 6 {
+                5
+            } else {
+                args[6].parse::<usize>().unwrap_or(5)
+            };
+
+            generate(&tensors, model_config, &ids, count, 1.0, 0.0);
+
+            let mut samples = Vec::with_capacity(iterations);
+            for _ in 0..iterations {
+                let start = std::time::Instant::now();
+                let generated = generate(&tensors, model_config, &ids, count, 1.0, 0.0);
+                let elapsed = start.elapsed();
+
+                samples.push(generated.len() as f64 / elapsed.as_secs_f64());
+            }
+
+            let (lower, upper) = confidence_interval_95(&samples);
+            println!(
+                "mean={:.2} tok/s ci95=[{:.2}, {:.2}]",
+                mean(&samples),
+                lower,
+                upper,
+            );
         }
         _ => {
             eprintln!("Unknown command {}", args[1]);
@@ -863,7 +1089,6 @@ fn main() {
         }
     }
 }
-
 
 // Tests
 
@@ -1041,15 +1266,36 @@ mod tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let summaries: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
         assert_eq!(summaries.len(), 2);
-        assert_eq!(summaries[0].get("name").unwrap(), &serde_json::json!("a_tensor"));
-        assert_eq!(summaries[0].get("dtype").unwrap(), &serde_json::json!("I32"));
+        assert_eq!(
+            summaries[0].get("name").unwrap(),
+            &serde_json::json!("a_tensor")
+        );
+        assert_eq!(
+            summaries[0].get("dtype").unwrap(),
+            &serde_json::json!("I32")
+        );
         assert_eq!(summaries[0].get("shape").unwrap(), &serde_json::json!([5]));
-        assert_eq!(summaries[0].get("first").unwrap(), &serde_json::json!([10, -20, 30, -40]));
+        assert_eq!(
+            summaries[0].get("first").unwrap(),
+            &serde_json::json!([10, -20, 30, -40])
+        );
 
-        assert_eq!(summaries[1].get("name").unwrap(), &serde_json::json!("z_tensor"));
-        assert_eq!(summaries[1].get("dtype").unwrap(), &serde_json::json!("F32"));
-        assert_eq!(summaries[1].get("shape").unwrap(), &serde_json::json!([2, 3]));
-        assert_eq!(summaries[1].get("first").unwrap(), &serde_json::json!([1.25, -2.5, 3.75, 4.5]));
+        assert_eq!(
+            summaries[1].get("name").unwrap(),
+            &serde_json::json!("z_tensor")
+        );
+        assert_eq!(
+            summaries[1].get("dtype").unwrap(),
+            &serde_json::json!("F32")
+        );
+        assert_eq!(
+            summaries[1].get("shape").unwrap(),
+            &serde_json::json!([2, 3])
+        );
+        assert_eq!(
+            summaries[1].get("first").unwrap(),
+            &serde_json::json!([1.25, -2.5, 3.75, 4.5])
+        );
     }
 
     #[test]
@@ -1058,7 +1304,14 @@ mod tests {
         create_test_model_combined("test/test_model.safetensors");
         fs::write("test/ids.json", br#"[1, 0]"#).unwrap();
         let output = process::Command::new("cargo")
-            .args(["run", "--quiet", "--", "embed", "test/test_model.safetensors", "test/ids.json"])
+            .args([
+                "run",
+                "--quiet",
+                "--",
+                "embed",
+                "test/test_model.safetensors",
+                "test/ids.json",
+            ])
             .output()
             .expect("Failed to execute command");
         assert!(output.status.success());
@@ -1072,7 +1325,11 @@ mod tests {
         let _guard = test_lock();
         create_test_model_combined("test/test_model.safetensors");
         fs::write("test/attn_input.json", br#"[[1, 0],[0, 1]]"#).unwrap();
-        fs::write("test/attn_config.json", br#"{"n_embd": 2, "n_head": 2, "n_layer": 1, "n_positions": 4, "vocab_size": 2}"#).unwrap();
+        fs::write(
+            "test/attn_config.json",
+            br#"{"n_embd": 2, "n_head": 2, "n_layer": 1, "n_positions": 4, "vocab_size": 2}"#,
+        )
+        .unwrap();
 
         let output = process::Command::new("cargo")
             .args([
@@ -1106,7 +1363,7 @@ mod tests {
         let input = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
 
         let full = multi_head_attention(0, 2, 2, &tensors, &input);
-        let mut cache = KVCache::new(1, 2);
+        let mut cache = KVCache::new(1, 2, 2, input.len());
         let mut incremental = Vec::new();
         for row in &input {
             incremental.extend(multi_head_attention_cached(
@@ -1125,8 +1382,8 @@ mod tests {
                 assert!((incremental_value - full_value).abs() < 1e-6);
             }
         }
-        assert_eq!(cache.keys[0][0].len(), input.len());
-        assert_eq!(cache.values[0][0].len(), input.len());
+        assert_eq!(cache.len(0, 0), input.len());
+        assert_eq!(cache.len(0, 1), input.len());
     }
 
     #[test]
@@ -1134,7 +1391,11 @@ mod tests {
         let _guard = test_lock();
         create_test_model_combined("test/test_model.safetensors");
         fs::write("test/block_input.json", br#"[[1, 2]]"#).unwrap();
-        fs::write("test/block_config.json", br#"{"n_embd": 2, "n_head": 2, "n_layer": 1, "n_positions": 4, "vocab_size": 2}"#).unwrap();
+        fs::write(
+            "test/block_config.json",
+            br#"{"n_embd": 2, "n_head": 2, "n_layer": 1, "n_positions": 4, "vocab_size": 2}"#,
+        )
+        .unwrap();
 
         let output = process::Command::new("cargo")
             .args([
@@ -1165,7 +1426,11 @@ mod tests {
         let _guard = test_lock();
         create_test_model_logits("test/logits_model.safetensors");
         fs::write("test/logits_ids.json", br#"[0]"#).unwrap();
-        fs::write("test/logits_config.json", br#"{"n_embd": 2, "n_head": 2, "n_layer": 1, "n_positions": 1, "vocab_size": 2}"#).unwrap();
+        fs::write(
+            "test/logits_config.json",
+            br#"{"n_embd": 2, "n_head": 2, "n_layer": 1, "n_positions": 1, "vocab_size": 2}"#,
+        )
+        .unwrap();
 
         let output = process::Command::new("cargo")
             .args([
@@ -1199,17 +1464,10 @@ mod tests {
             num_layers: 1,
             num_heads: 2,
             num_embeddings: 2,
+            num_positions: 4,
         };
-        
-        let generated = generate_with_rng(
-            &tensors,
-            model_config,
-            &[0],
-            3,
-            1.0,
-            1.0,
-            &mut rng,
-        );
+
+        let generated = generate_with_rng(&tensors, model_config, &[0], 3, 1.0, 1.0, &mut rng);
 
         assert_eq!(generated.len(), 3);
         assert_eq!(generated, vec![1, 1, 1]);
@@ -1226,6 +1484,7 @@ mod tests {
             num_layers: 1,
             num_heads: 2,
             num_embeddings: 2,
+            num_positions: 4,
         };
 
         let generated = generate_with_rng(&tensors, model_config, &[0], 3, 1.0, 0.0, &mut rng);
@@ -1273,6 +1532,7 @@ mod tests {
             num_layers: 0,
             num_heads: 1,
             num_embeddings: 2,
+            num_positions: 4,
         };
         let mut rng = StdRng::seed_from_u64(42);
         let generated = generate_with_rng(&tensors, config, &[1], 2, 1.0, 1.0, &mut rng);
