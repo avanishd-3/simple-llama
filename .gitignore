@@ -11,3 +11,6 @@ target/
 
 # Temp files
 tmp/
+
+# MacOS
+.DS_Store
