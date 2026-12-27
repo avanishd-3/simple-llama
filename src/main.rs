@@ -65,6 +65,7 @@ impl ValueFormatter for TokenFormatter {
         unit
     }
 
+    // Convert throughput to tokens/s
     fn scale_throughputs(
         &self,
         _typical_value: f64,
