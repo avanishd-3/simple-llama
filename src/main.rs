@@ -1,10 +1,90 @@
+use criterion::{
+    Criterion, Throughput,
+    measurement::{Measurement, ValueFormatter},
+};
 use rand::RngExt;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::hint::black_box;
 use std::process;
 use std::thread;
+use std::time::{Duration, Instant};
+
+struct TokenMeasurement;
+struct TokenFormatter;
+
+static TOKEN_FORMATTER: TokenFormatter = TokenFormatter;
+
+impl Measurement for TokenMeasurement {
+    type Intermediate = Instant;
+    type Value = Duration;
+
+    fn start(&self) -> Self::Intermediate {
+        Instant::now()
+    }
+
+    fn end(&self, start: Self::Intermediate) -> Self::Value {
+        start.elapsed()
+    }
+
+    fn add(&self, left: &Self::Value, right: &Self::Value) -> Self::Value {
+        *left + *right
+    }
+
+    fn zero(&self) -> Self::Value {
+        Duration::ZERO
+    }
+
+    fn to_f64(&self, value: &Self::Value) -> f64 {
+        value.as_nanos() as f64
+    }
+
+    fn formatter(&self) -> &dyn ValueFormatter {
+        &TOKEN_FORMATTER
+    }
+}
+
+impl ValueFormatter for TokenFormatter {
+    fn scale_values(&self, typical_value: f64, values: &mut [f64]) -> &'static str {
+        let (scale, unit) = if typical_value >= 1_000_000_000.0 {
+            (1_000_000_000.0, "s")
+        } else if typical_value >= 1_000_000.0 {
+            (1_000_000.0, "ms")
+        } else if typical_value >= 1_000.0 {
+            (1_000.0, "us")
+        } else {
+            (1.0, "ns")
+        };
+        values.iter_mut().for_each(|value| *value /= scale);
+        unit
+    }
+
+    fn scale_throughputs(
+        &self,
+        _typical_value: f64,
+        throughput: &Throughput,
+        values: &mut [f64],
+    ) -> &'static str {
+        let (count, unit) = match throughput {
+            Throughput::Bits(count) => (*count as f64, "bit/s"),
+            Throughput::Bytes(count) | Throughput::BytesDecimal(count) => (*count as f64, "B/s"),
+            Throughput::Elements(count)
+            | Throughput::ElementsAndBytes {
+                elements: count, ..
+            } => (*count as f64, "tok/s"),
+        };
+        values
+            .iter_mut()
+            .for_each(|value| *value = count * 1_000_000_000.0 / *value);
+        unit
+    }
+
+    fn scale_for_machines(&self, _values: &mut [f64]) -> &'static str {
+        "ns"
+    }
+}
 
 // One table of numbers from a safetensors file.
 struct Tensor {
@@ -830,34 +910,11 @@ fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + ((2.0 / std::f32::consts::PI).sqrt() * (x + 0.044_715 * x.powi(3))).tanh())
 }
 
-fn mean(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
-}
-
-fn confidence_interval_95(values: &[f64]) -> (f64, f64) {
-    if values.len() < 2 {
-        let value = values.first().copied().unwrap_or(0.0);
-        return (value, value);
-    }
-    let average = mean(values);
-    let variance = values
-        .iter()
-        .map(|value| (value - average).powi(2))
-        .sum::<f64>()
-        / (values.len() - 1) as f64;
-    let standard_error = (variance / values.len() as f64).sqrt();
-    let critical_value = 1.96;
-    (
-        average - critical_value * standard_error,
-        average + critical_value * standard_error,
-    )
-}
-
 fn main() {
     // You can use print statements as follows for debugging, they'll be visible when running tests.
     eprintln!("Logs from your program will appear here!");
 
-    // Set the number of threads for Rayon based on the RAYON_NUM_THREADS environment variable, or 
+    // Set the number of threads for Rayon based on the RAYON_NUM_THREADS environment variable, or
     // default to the number of available logical cores.
     let default_threads = thread::available_parallelism()
         .map(|count| count.get())
@@ -1038,50 +1095,44 @@ fn main() {
         "benchmark" => {
             if args.len() < 5 {
                 eprintln!(
-                    "Usage: {} benchmark <model.safetensors> <config.json> <ids.json> <count> <iterations>",
+                    "Usage: {} benchmark <model.safetensors> <config.json> <ids.json> [count]",
                     args[0]
                 );
                 process::exit(1);
             }
 
-            // Compute a 95% confidence interval for tokens/sec
-            // This benchmark is intended to be run with GPT-2
-
             let tensors = load_tensors(&args[2]);
             let model_config = parse_config(&args[3]);
             let ids = parse_ids(&args[4]);
+            let count = args
+                .get(5)
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(20);
 
-            // Simple way to make count and iterations optional
-            let count = if args.len() < 6 {
-                20
-            } else {
-                args[5].parse::<usize>().unwrap_or(20)
-            };
-
-            let iterations = if args.len() < 6 {
-                5
-            } else {
-                args[6].parse::<usize>().unwrap_or(5)
-            };
-
-            generate(&tensors, model_config, &ids, count, 1.0, 0.0);
-
-            let mut samples = Vec::with_capacity(iterations);
-            for _ in 0..iterations {
-                let start = std::time::Instant::now();
-                let generated = generate(&tensors, model_config, &ids, count, 1.0, 0.0);
-                let elapsed = start.elapsed();
-
-                samples.push(generated.len() as f64 / elapsed.as_secs_f64());
-            }
-
-            let (lower, upper) = confidence_interval_95(&samples);
-            println!(
-                "mean={:.2} tok/s ci95=[{:.2}, {:.2}]",
-                mean(&samples),
-                lower,
-                upper,
-            );
+            let mut criterion = Criterion::default()
+                .with_measurement(TokenMeasurement)
+                .sample_size(10);
+            let mut group = criterion.benchmark_group("generation");
+            group.confidence_level(0.95);
+            group.throughput(Throughput::Elements(count as u64));
+            group.bench_function(format!("{count}_tokens"), |b| {
+                b.iter_custom(|iterations| {
+                    let start = Instant::now();
+                    for _ in 0..iterations {
+                        black_box(generate(
+                            black_box(&tensors),
+                            model_config,
+                            black_box(&ids),
+                            count,
+                            1.0,
+                            0.0,
+                        ));
+                    }
+                    start.elapsed()
+                })
+            });
+            group.finish();
+            criterion.final_summary();
         }
         _ => {
             eprintln!("Unknown command {}", args[1]);
