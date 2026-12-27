@@ -2,6 +2,7 @@ use criterion::{
     Criterion, Throughput,
     measurement::{Measurement, ValueFormatter},
 };
+use fearless_simd::{Level, Simd, dispatch, prelude::*};
 use rand::RngExt;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -9,8 +10,11 @@ use std::env;
 use std::fs;
 use std::hint::black_box;
 use std::process;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
+
+static SIMD_LEVEL: OnceLock<Level> = OnceLock::new();
 
 struct TokenMeasurement;
 struct TokenFormatter;
@@ -420,9 +424,8 @@ fn multi_head_attention_cached(
 
         // Q, K, V vectors for each position in the input
         let per_section = qkv_dim / 3;
-        let q = qkv[0..per_section].to_vec();
-        let k = qkv[per_section..2 * per_section].to_vec();
-        let v = qkv[2 * per_section..qkv_dim].to_vec();
+        let (q, qkv_rest) = qkv.split_at(per_section);
+        let (k, v) = qkv_rest.split_at(per_section);
 
         let mut concatenated = Vec::with_capacity(num_embeddings);
 
@@ -561,16 +564,9 @@ fn block_cached(
     let layer_norm_1_weight = tensors.get(&format!("h.{layer_num}.ln_1.weight")).unwrap();
     let layer_norm_1_bias = tensors.get(&format!("h.{layer_num}.ln_1.bias")).unwrap();
 
-    // Clone needed
     let normalized_input: Vec<Vec<f32>> = input
         .iter()
-        .map(|row| {
-            layer_norm(
-                row.clone(),
-                &layer_norm_1_weight.values,
-                &layer_norm_1_bias.values,
-            )
-        })
+        .map(|row| layer_norm(row, &layer_norm_1_weight.values, &layer_norm_1_bias.values))
         .collect();
 
     // Compute attention output on normalized input
@@ -598,34 +594,21 @@ fn block_cached(
     let layer_norm_2_weight = tensors.get(&format!("h.{layer_num}.ln_2.weight")).unwrap();
     let layer_norm_2_bias = tensors.get(&format!("h.{layer_num}.ln_2.bias")).unwrap();
 
-    // Clone needed
+    
     let normalized_input_2: Vec<Vec<f32>> = attention_output
         .iter()
-        .map(|row| {
-            layer_norm(
-                row.clone(),
-                &layer_norm_2_weight.values,
-                &layer_norm_2_bias.values,
-            )
-        })
+        .map(|row| layer_norm(row, &layer_norm_2_weight.values, &layer_norm_2_bias.values))
         .collect();
 
     let mlp_projected_output = mlp(layer_num, num_embeddings, tensors, &normalized_input_2);
 
-    // Returns
-    mlp_projected_output
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let row_len = row.len();
-            let mut new_row = Vec::with_capacity(row_len);
-            (0..row_len).for_each(|j| {
-                new_row.push(attention_output[i][j] + row[j]);
-            });
+    for (i, row) in attention_output.iter_mut().enumerate() {
+        for (j, value) in row.iter_mut().enumerate() {
+            *value += mlp_projected_output[i][j];
+        }
+    }
 
-            new_row
-        })
-        .collect::<Vec<Vec<f32>>>()
+    attention_output
 }
 
 fn logits(
@@ -674,6 +657,56 @@ fn logits_with_cache_from_position(
     start_position: usize,
     cache: &mut KVCache,
 ) -> Vec<f32> {
+    /*
+     * Compute the logits for the given input.
+     * Pseudocode:
+     *    rows = embedding of ids.json
+     *    for each layer from 0 to n_layer - 1:
+     *         rows = block(rows)
+     *
+     *    last = layer_norm(last_row, ln_f.weight, ln_f.bias)
+     *
+     *    for each token t:
+     *      logit[t] = dot(last, wte.weight[t])
+     */
+    let last = hidden_state_with_cache_from_position(
+        tensors,
+        num_layers,
+        num_heads,
+        num_embeddings,
+        ids,
+        start_position,
+        cache,
+    );
+
+    let wte = tensors.get("wte.weight").unwrap();
+    let mut logits = vec![0.0f32; wte.shape[0] as usize];
+    let level = *SIMD_LEVEL.get_or_init(Level::new);
+
+    // Compute logits with SIMD and multi-threading
+    dispatch!(level, simd => {
+        logits.par_iter_mut().enumerate().for_each(|(t, logit)| {
+            *logit = dot_product_simd(
+                simd,
+                &last,
+                &wte.values[t * num_embeddings..(t + 1) * num_embeddings],
+            );
+        });
+    });
+
+    logits
+}
+
+// Compute hidden state with cache
+fn hidden_state_with_cache_from_position(
+    tensors: &HashMap<String, Tensor>,
+    num_layers: usize,
+    num_heads: usize,
+    num_embeddings: usize,
+    ids: &[usize],
+    start_position: usize,
+    cache: &mut KVCache,
+) -> Vec<f32> {
     let final_ln_weight = tensors.get("ln_f.weight").unwrap();
     let final_ln_bias = tensors.get("ln_f.bias").unwrap();
 
@@ -685,39 +718,51 @@ fn logits_with_cache_from_position(
         rows = block_cached(tensors, &rows, layer, num_heads, num_embeddings, cache);
     }
 
-    /*
-     * Compute the logits for the given input.
-     * Pseudocode:
-     *    rows = embedding of ids.json
-     *    for each leyaer from 0 to n_layer - 1:
-     *         rows = block(rows)
-     *
-     *    last = layer_norm(last_row, ln_f.weight, ln_f.bias)
-     *
-     *    for each token t:
-     *      logit[t] = dot(last, wte.weight[t])
-     */
-
     // Final layer norm on the last row
     let last_row = rows.last().unwrap();
-    let last = layer_norm(
-        last_row.clone(),
-        &final_ln_weight.values,
-        &final_ln_bias.values,
+    layer_norm(last_row, &final_ln_weight.values, &final_ln_bias.values)
+}
+
+// Fast greedy token selection
+fn greedy_token_with_cache_from_position(
+    tensors: &HashMap<String, Tensor>,
+    num_layers: usize,
+    num_heads: usize,
+    num_embeddings: usize,
+    ids: &[usize],
+    start_position: usize,
+    cache: &mut KVCache,
+) -> usize {
+    let last = hidden_state_with_cache_from_position(
+        tensors,
+        num_layers,
+        num_heads,
+        num_embeddings,
+        ids,
+        start_position,
+        cache,
     );
-
-    // Logit calc
     let wte = tensors.get("wte.weight").unwrap();
-    let mut logits = vec![0.0f32; wte.shape[0] as usize];
+    let vocab_size = wte.shape[0] as usize;
+    let level = *SIMD_LEVEL.get_or_init(Level::new);
 
-    logits.par_iter_mut().enumerate().for_each(|(t, logit)| {
-        *logit = dot_product(
-            &last,
-            &wte.values[t * num_embeddings..(t + 1) * num_embeddings],
-        );
-    });
-
-    logits
+    dispatch!(level, simd => {
+        wte.values[..vocab_size * num_embeddings]
+            .par_chunks_exact(num_embeddings)
+            .enumerate()
+            .map(|(token, row)| (token, dot_product_simd(simd, &last, row)))
+            .reduce_with(|best, candidate| {
+                if candidate.1.total_cmp(&best.1).is_gt()
+                    || (candidate.1.total_cmp(&best.1).is_eq() && candidate.0 < best.0)
+                {
+                    candidate
+                } else {
+                    best
+                }
+            })
+    })
+    .expect("vocabulary must contain at least one token")
+    .0
 }
 
 fn generate(
@@ -750,11 +795,15 @@ fn generate_with_rng(
 ) -> Vec<usize> {
     let mut ids = initial_ids.to_vec();
     let mut new_ids = Vec::with_capacity(count);
+    let cache_positions = initial_ids
+        .len()
+        .saturating_add(count)
+        .min(model_config.num_positions);
     let mut cache = KVCache::new(
         model_config.num_layers,
         model_config.num_heads,
         model_config.num_embeddings,
-        model_config.num_positions,
+        cache_positions,
     );
     let mut last_generated: Option<usize> = None;
 
@@ -782,44 +831,50 @@ fn generate_with_rng(
      */
 
     for _ in 0..count {
-        // Only extend the cache with new tokens
-        // Calculate embedding only for the last generated token, and then run the block for that token only
-        let logits = if let Some(last) = last_generated {
-            logits_with_cache_from_position(
-                tensors,
-                model_config.num_layers,
-                model_config.num_heads,
-                model_config.num_embeddings,
-                &[last],
-                ids.len() - 1,
-                &mut cache,
-            )
-        } else {
-            logits_with_cache(
-                tensors,
-                model_config.num_layers,
-                model_config.num_heads,
-                model_config.num_embeddings,
-                &ids,
-                &mut cache,
-            )
-        };
-        let scores: Vec<f32> = if top_p == 0.0 {
-            Vec::new()
-        } else {
-            softmax(logits.iter().map(|&x| x / temperature).collect())
-        };
         let best = if top_p == 0.0 {
-            // Greedy decode (i.e., pick the highest probability token)
-            (1..logits.len()).fold(0, |best, id| {
-                let comparison = logits[id].total_cmp(&logits[best]);
-                if comparison.is_gt() || (comparison.is_eq() && id < best) {
-                    id
-                } else {
-                    best
-                }
-            })
+            if let Some(last) = last_generated {
+                greedy_token_with_cache_from_position(
+                    tensors,
+                    model_config.num_layers,
+                    model_config.num_heads,
+                    model_config.num_embeddings,
+                    &[last],
+                    ids.len() - 1,
+                    &mut cache,
+                )
+            } else {
+                greedy_token_with_cache_from_position(
+                    tensors,
+                    model_config.num_layers,
+                    model_config.num_heads,
+                    model_config.num_embeddings,
+                    &ids,
+                    0,
+                    &mut cache,
+                )
+            }
         } else {
+            let logits = if let Some(last) = last_generated {
+                logits_with_cache_from_position(
+                    tensors,
+                    model_config.num_layers,
+                    model_config.num_heads,
+                    model_config.num_embeddings,
+                    &[last],
+                    ids.len() - 1,
+                    &mut cache,
+                )
+            } else {
+                logits_with_cache(
+                    tensors,
+                    model_config.num_layers,
+                    model_config.num_heads,
+                    model_config.num_embeddings,
+                    &ids,
+                    &mut cache,
+                )
+            };
+            let scores = softmax(logits.iter().map(|&x| x / temperature).collect());
             let mut order: Vec<usize> = (0..scores.len()).collect();
             order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
 
@@ -891,11 +946,44 @@ fn softmax(x: Vec<f32>) -> Vec<f32> {
 
 fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    let level = *SIMD_LEVEL.get_or_init(Level::new);
+    dispatch!(level, simd => dot_product_simd(simd, a, b))
+}
+
+#[inline(always)]
+fn dot_product_simd<S: Simd>(simd: S, a: &[f32], b: &[f32]) -> f32 {
+    let lanes = S::f32s::LEN;
+    let block_size = lanes * 4;
+    let mut sums = [S::f32s::splat(simd, 0.0); 4];
+    let mut a_blocks = a.chunks_exact(block_size);
+    let mut b_blocks = b.chunks_exact(block_size);
+
+    // Process full blocks first
+    for (a_block, b_block) in a_blocks.by_ref().zip(b_blocks.by_ref()) {
+        for (index, sum) in sums.iter_mut().enumerate() {
+            let start = index * lanes;
+            let a_values = S::f32s::from_slice(simd, &a_block[start..start + lanes]);
+            let b_values = S::f32s::from_slice(simd, &b_block[start..start + lanes]);
+            *sum += a_values * b_values;
+        }
+    }
+    // Handle remaining elements (leftovers)
+    let mut sum = ((sums[0] + sums[1]) + sums[2] + sums[3]).reduce_sum();
+    let mut a_vectors = a_blocks.remainder().chunks_exact(lanes);
+    let mut b_vectors = b_blocks.remainder().chunks_exact(lanes);
+    for (a_values, b_values) in a_vectors.by_ref().zip(b_vectors.by_ref()) {
+        let a_values = S::f32s::from_slice(simd, a_values);
+        let b_values = S::f32s::from_slice(simd, b_values);
+        sum += (a_values * b_values).reduce_sum();
+    }
+    for (&a_value, &b_value) in a_vectors.remainder().iter().zip(b_vectors.remainder()) {
+        sum += a_value * b_value;
+    }
+    sum
 }
 
 // GPT-2 layer norm formula: layer_norm(x) = (x - mean) / sqrt(variance + 0.00001) * weight + bias
-fn layer_norm(x: Vec<f32>, weight: &[f32], bias: &[f32]) -> Vec<f32> {
+fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32]) -> Vec<f32> {
     let mean = x.iter().sum::<f32>() / x.len() as f32;
     let variance = x.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / x.len() as f32;
     let std = (variance + 1e-5).sqrt(); // I think GPT-2 uses 1e-5 to avoid division by 0
