@@ -1,6 +1,6 @@
 # simple-llama
 
-Single-file inference server (CPU-only) for GPT-2. Achieves about 150 tokens/second on an M4 Pro.
+Single-file inference server (CPU-only) for GPT-2. Achieves about 180 tokens/second on an M4 Pro.
 
 ## Running GPT-2
 

@@ -411,17 +411,12 @@ fn multi_head_attention_cached(
 
     for input_vector in input {
         assert_eq!(input_vector.len(), input_dim);
-        let mut qkv = vec![0.0f32; qkv_dim];
-        for input_idx in 0..input_dim {
-            let weight_row = &attn_weight.values[input_idx * qkv_dim..(input_idx + 1) * qkv_dim];
-            let input_value = input_vector[input_idx];
-            for output_idx in 0..qkv_dim {
-                qkv[output_idx] += input_value * weight_row[output_idx];
-            }
-        }
-        for (output_idx, value) in qkv.iter_mut().enumerate() {
-            *value += attn_bias.values[output_idx];
-        }
+        let qkv = matrix_vector(
+            input_vector,
+            &attn_weight.values,
+            qkv_dim,
+            &attn_bias.values,
+        );
 
         // Q, K, V vectors for each position in the input
         let per_section = qkv_dim / 3;
@@ -509,17 +504,9 @@ fn mlp(
             assert_eq!(row.len(), num_embeddings);
 
             // MLP part
-            let mut wide = vec![0.0f32; wide_dim];
-            for input_idx in 0..num_embeddings {
-                let weight_row =
-                    &fc_weight.values[input_idx * wide_dim..(input_idx + 1) * wide_dim];
-                let input_value = row[input_idx];
-                for wide_idx in 0..wide_dim {
-                    wide[wide_idx] += input_value * weight_row[wide_idx];
-                }
-            }
-            for (wide_idx, value) in wide.iter_mut().enumerate() {
-                *value = gelu(*value + fc_bias.values[wide_idx]);
+            let mut wide = matrix_vector(row, &fc_weight.values, wide_dim, &fc_bias.values);
+            for value in &mut wide {
+                *value = gelu(*value);
             }
 
             // Project back to embedding space
@@ -595,7 +582,6 @@ fn block_cached(
     let layer_norm_2_weight = tensors.get(&format!("h.{layer_num}.ln_2.weight")).unwrap();
     let layer_norm_2_bias = tensors.get(&format!("h.{layer_num}.ln_2.bias")).unwrap();
 
-    
     let normalized_input_2: Vec<Vec<f32>> = attention_output
         .iter()
         .map(|row| layer_norm(row, &layer_norm_2_weight.values, &layer_norm_2_bias.values))
@@ -917,21 +903,50 @@ fn project_to_embedding_space(
     proj_bias: &Tensor,
     input: &[f32],
 ) -> Vec<f32> {
-    let mut projected = vec![0.0f32; outer_index];
+    assert_eq!(input.len(), inner_index);
+    matrix_vector(input, &proj_weight.values, outer_index, &proj_bias.values)
+}
 
-    for input_idx in 0..inner_index {
-        let weight_row =
-            &proj_weight.values[input_idx * outer_index..(input_idx + 1) * outer_index];
-        let input_value = input[input_idx];
-        for output_idx in 0..outer_index {
-            projected[output_idx] += input_value * weight_row[output_idx];
+fn matrix_vector(input: &[f32], weights: &[f32], output_dim: usize, bias: &[f32]) -> Vec<f32> {
+    assert_eq!(weights.len(), input.len() * output_dim);
+    assert_eq!(bias.len(), output_dim);
+
+    let mut output = vec![0.0f32; output_dim];
+    // Chunk matrices across threads for large inputs
+    if input.len().saturating_mul(output_dim) >= 32_768 {
+        let chunk_size = input.len().div_ceil(rayon::current_num_threads());
+        let partials: Vec<Vec<f32>> = input
+            .par_chunks(chunk_size)
+            .zip(weights.par_chunks(chunk_size * output_dim))
+            .map(|(input_rows, weight_rows)| {
+                let mut partial = vec![0.0f32; output_dim];
+                for (&input_value, weight_row) in
+                    input_rows.iter().zip(weight_rows.chunks_exact(output_dim))
+                {
+                    for (sum, &weight) in partial.iter_mut().zip(weight_row) {
+                        *sum += input_value * weight;
+                    }
+                }
+                partial
+            })
+            .collect();
+        for partial in partials {
+            for (sum, value) in output.iter_mut().zip(partial) {
+                *sum += value;
+            }
+        }
+    } else {
+        for (&input_value, weight_row) in input.iter().zip(weights.chunks_exact(output_dim)) {
+            for (sum, &weight) in output.iter_mut().zip(weight_row) {
+                *sum += input_value * weight;
+            }
         }
     }
-    for (output_idx, projected_value) in projected.iter_mut().enumerate() {
-        *projected_value += proj_bias.values[output_idx];
-    }
 
-    projected
+    for (value, &bias) in output.iter_mut().zip(bias) {
+        *value += bias;
+    }
+    output
 }
 
 /*
@@ -1004,14 +1019,14 @@ fn main() {
     eprintln!("Logs from your program will appear here!");
 
     // Set the number of threads for Rayon based on the RAYON_NUM_THREADS environment variable, or
-    // default to the number of available logical cores.
+    // default to floor(4/3 * num_threads).
     let default_threads = thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1);
     let thread_count = env::var("RAYON_NUM_THREADS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(default_threads);
+        .unwrap_or_else(|| default_threads.saturating_add(default_threads / 3));
     rayon::ThreadPoolBuilder::new()
         .num_threads(thread_count)
         .build_global()
@@ -1374,6 +1389,29 @@ mod tests {
 
         fs::create_dir_all("test").unwrap();
         fs::write(path, file).unwrap();
+    }
+
+    #[test]
+    fn test_matrix_vector_parallel_matches_sequential_reference() {
+        let rows = 129;
+        let columns = 257;
+        let input: Vec<f32> = (0..rows).map(|i| (i as f32 - 64.0) / 64.0).collect();
+        let weights: Vec<f32> = (0..rows * columns)
+            .map(|i| (i as f32 % 31.0 - 15.0) / 31.0)
+            .collect();
+        let bias: Vec<f32> = (0..columns).map(|i| i as f32 / 100.0).collect();
+
+        let actual = matrix_vector(&input, &weights, columns, &bias);
+        let mut expected = bias;
+        for (&input_value, row) in input.iter().zip(weights.chunks_exact(columns)) {
+            for (sum, &weight) in expected.iter_mut().zip(row) {
+                *sum += input_value * weight;
+            }
+        }
+
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-4);
+        }
     }
 
     #[test]
