@@ -2,7 +2,7 @@
 
 Single-file inference server (CPU-only) for GPT-2. 
 
-Achieves about 390 tok/s prefill and 166 tok/s decode.
+Achieves about 390 tok/s prefill and 166 tok/s decode (prefill 5 tokens, decode 20 tokens).
 
 ## Running GPT-2
 
@@ -31,6 +31,6 @@ Sample tokens.json
 
 ## Benchmarking
 
-Run `cargo run --release -- benchmark model.safetensors config.json ids.json [count]` to benchmark
+Run `./simple_llama.sh benchmark model.safetensors config.json ids.json [count]` to benchmark
 the prompt prefill and token decode separately. Decode uses top-p sampling with temperature 1.0
 and top_p 1.0.

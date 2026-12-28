@@ -504,10 +504,13 @@ fn mlp(
             assert_eq!(row.len(), num_embeddings);
 
             // MLP part
-            let mut wide = matrix_vector(row, &fc_weight.values, wide_dim, &fc_bias.values);
-            for value in &mut wide {
-                *value = gelu(*value);
-            }
+            let wide = matrix_vector_with_activation(
+                row,
+                &fc_weight.values,
+                wide_dim,
+                &fc_bias.values,
+                gelu,
+            );
 
             // Project back to embedding space
             project_to_embedding_space(num_embeddings, wide_dim, proj_weight, proj_bias, &wide)
@@ -912,6 +915,16 @@ fn project_to_embedding_space(
 }
 
 fn matrix_vector(input: &[f32], weights: &[f32], output_dim: usize, bias: &[f32]) -> Vec<f32> {
+    matrix_vector_with_activation(input, weights, output_dim, bias, |value| value)
+}
+
+fn matrix_vector_with_activation(
+    input: &[f32],
+    weights: &[f32],
+    output_dim: usize,
+    bias: &[f32],
+    activation: impl Fn(f32) -> f32,
+) -> Vec<f32> {
     assert_eq!(weights.len(), input.len() * output_dim);
     assert_eq!(bias.len(), output_dim);
 
@@ -947,8 +960,9 @@ fn matrix_vector(input: &[f32], weights: &[f32], output_dim: usize, bias: &[f32]
         }
     }
 
+    // Apply activation with matrix-vector product to avoid extra allocations
     for (value, &bias) in output.iter_mut().zip(bias) {
-        *value += bias;
+        *value = activation(*value + bias);
     }
     output
 }
@@ -957,11 +971,18 @@ fn matrix_vector(input: &[f32], weights: &[f32], output_dim: usize, bias: &[f32]
     Math functions
 */
 
-fn softmax(x: Vec<f32>) -> Vec<f32> {
+fn softmax(mut x: Vec<f32>) -> Vec<f32> {
+    // Subtract max for numerical stability
+    // Perform all operations in-place to avoid extra allocations
     let max = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let exp: Vec<f32> = x.iter().map(|&v| (v - max).exp()).collect(); // Subtract max for numerical stability
-    let sum: f32 = exp.iter().sum();
-    exp.iter().map(|&v| v / sum).collect()
+    for value in &mut x {
+        *value = (*value - max).exp();
+    }
+    let sum: f32 = x.iter().sum();
+    for value in &mut x {
+        *value /= sum;
+    }
+    x
 }
 
 fn dot_product(a: &[f32], b: &[f32]) -> f32 {
