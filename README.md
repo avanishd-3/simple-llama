@@ -1,6 +1,8 @@
 # simple-llama
 
-Single-file inference server (CPU-only) for GPT-2. Achieves about 180 tokens/second on an M4 Pro.
+Single-file inference server (CPU-only) for GPT-2. 
+
+Achieves about 390 tok/s prefill and 166 tok/s decode.
 
 ## Running GPT-2
 
@@ -26,3 +28,9 @@ Sample tokens.json
 ```json
 {"count": 6, "temperature": 1.0, "top_p": 0.0}
 ```
+
+## Benchmarking
+
+Run `cargo run --release -- benchmark model.safetensors config.json ids.json [count]` to benchmark
+the prompt prefill and token decode separately. Decode uses top-p sampling with temperature 1.0
+and top_p 1.0.

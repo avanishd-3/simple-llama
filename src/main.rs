@@ -752,6 +752,34 @@ fn greedy_token_with_cache_from_position(
     .0
 }
 
+fn sample_token(logits: &[f32], temperature: f32, top_p: f32, rng: &mut impl rand::Rng) -> usize {
+    let scores = softmax(logits.iter().map(|&x| x / temperature).collect());
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
+
+    let mut cumulative = 0.0;
+    let kept_len = order
+        .iter()
+        .position(|&id| {
+            cumulative += scores[id];
+            cumulative >= top_p
+        })
+        .map(|index| index + 1)
+        .unwrap_or(order.len().max(1)); // Should not hit the or case
+    let kept = &order[..kept_len];
+    let kept_p_sum: f32 = kept.iter().map(|&id| scores[id]).sum();
+
+    let r = rng.random::<f32>();
+    let mut cumulative_kept = 0.0;
+    kept.iter()
+        .copied()
+        .find(|&id| {
+            cumulative_kept += scores[id] / kept_p_sum;
+            cumulative_kept >= r
+        })
+        .unwrap_or(kept[kept.len() - 1]) // Should not hit the or case
+}
+
 fn generate(
     tensors: &HashMap<String, Tensor>,
     model_config: GPT2Config,
@@ -861,31 +889,7 @@ fn generate_with_rng(
                     &mut cache,
                 )
             };
-            let scores = softmax(logits.iter().map(|&x| x / temperature).collect());
-            let mut order: Vec<usize> = (0..scores.len()).collect();
-            order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
-
-            let mut cumulative = 0.0;
-            let kept_len = order
-                .iter()
-                .position(|&id| {
-                    cumulative += scores[id];
-                    cumulative >= top_p
-                })
-                .map(|index| index + 1)
-                .unwrap_or(order.len().max(1)); // Should not hit the or case
-            let kept = &order[..kept_len];
-            let kept_p_sum: f32 = kept.iter().map(|&id| scores[id]).sum();
-
-            let r = rng.random::<f32>();
-            let mut cumulative_kept = 0.0;
-            kept.iter()
-                .copied()
-                .find(|&id| {
-                    cumulative_kept += scores[id] / kept_p_sum;
-                    cumulative_kept >= r
-                })
-                .unwrap_or(kept[kept.len() - 1]) // Should not hit the or case
+            sample_token(&logits, temperature, top_p, rng)
         };
 
         ids.push(best); // Need to keep track of the full sequence for the next logits calculation
@@ -1216,26 +1220,73 @@ fn main() {
             let mut criterion = Criterion::default()
                 .with_measurement(TokenMeasurement)
                 .sample_size(10);
-            let mut group = criterion.benchmark_group("generation");
-            group.confidence_level(0.95);
-            group.throughput(Throughput::Elements(count as u64));
-            group.bench_function(format!("{count}_tokens"), |b| {
+            let mut prefill = criterion.benchmark_group("prefill");
+            prefill.confidence_level(0.95);
+            prefill.throughput(Throughput::Elements(ids.len() as u64));
+            prefill.bench_function(format!("{}_tokens", ids.len()), |b| {
                 b.iter_custom(|iterations| {
                     let start = Instant::now();
                     for _ in 0..iterations {
-                        black_box(generate(
+                        black_box(logits(
                             black_box(&tensors),
-                            model_config,
+                            model_config.num_layers,
+                            model_config.num_heads,
+                            model_config.num_embeddings,
                             black_box(&ids),
-                            count,
-                            1.0,
-                            0.0,
                         ));
                     }
                     start.elapsed()
                 })
             });
-            group.finish();
+            prefill.finish();
+
+            let mut decode = criterion.benchmark_group("decode");
+            decode.confidence_level(0.95);
+            decode.throughput(Throughput::Elements(count as u64));
+            decode.bench_function(format!("{count}_tokens"), |b| {
+                b.iter_custom(|iterations| {
+                    let mut elapsed = Duration::ZERO;
+                    for _ in 0..iterations {
+                        let mut cache = KVCache::new(
+                            model_config.num_layers,
+                            model_config.num_heads,
+                            model_config.num_embeddings,
+                            ids.len()
+                                .saturating_add(count)
+                                .min(model_config.num_positions),
+                        );
+                        let prefill_logits = logits_with_cache(
+                            black_box(&tensors),
+                            model_config.num_layers,
+                            model_config.num_heads,
+                            model_config.num_embeddings,
+                            black_box(&ids),
+                            &mut cache,
+                        );
+
+                        let start = Instant::now();
+                        let mut rng = rand::rng();
+                        let mut token =
+                            sample_token(black_box(&prefill_logits), 1.0, 1.0, &mut rng);
+                        for generated_count in 1..count {
+                            let logits = logits_with_cache_from_position(
+                                black_box(&tensors),
+                                model_config.num_layers,
+                                model_config.num_heads,
+                                model_config.num_embeddings,
+                                black_box(&[token]),
+                                ids.len() + generated_count - 1,
+                                &mut cache,
+                            );
+                            token = sample_token(black_box(&logits), 1.0, 1.0, &mut rng);
+                        }
+                        elapsed += start.elapsed();
+                        black_box(token);
+                    }
+                    elapsed
+                })
+            });
+            decode.finish();
             criterion.final_summary();
         }
         _ => {
