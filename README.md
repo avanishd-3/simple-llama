@@ -1,6 +1,6 @@
 # simple-llama
 
-Single-file CPU-only inference server for GPT-2 (no quantization).
+Single-file CPU-only inference engine for GPT-2 (no quantization).
 
 Achieves about 390 tok/s prefill and 166 tok/s decode (prefill 5 tokens, decode 20 tokens).
 
